@@ -58,9 +58,27 @@ it must say `KB2j`, 1280×720, 25 fps.
 
 ## LibOrbisPkg
 
-Used to extract and rebuild the DLC package.
-<https://github.com/maxton/LibOrbisPkg> — grab a release, or build it with the
-.NET SDK. It ships `PkgEditor` (GUI) and `PkgTool` (CLI).
+Used to extract and rebuild the DLC package. <https://github.com/maxton/LibOrbisPkg>
+
+There is exactly one release, **v0.2 (0.2.231), from May 2020**. The author calls
+it beta-quality software. The repository is not archived but has not seen a commit
+since October 2023, so this is as good as it gets.
+
+Download both from
+<https://github.com/maxton/LibOrbisPkg/releases/tag/v0.2>:
+
+| Asset | What it is |
+|---|---|
+| `PkgEditor-0.2.231.zip` | Windows GUI — building the package |
+| `PkgTool-0.2.231.zip` | Windows CLI — extracting the package |
+
+`PkgEditor` needs the .NET Framework, which is already on any current Windows.
+Extract both somewhere stable such as `C:\LibOrbisPkg\`.
+
+There are also `*.Core-*` assets built on .NET Core, including
+`PkgTool.Core-osx-x64-0.2.231.zip` and a Linux build. Only `PkgTool` is available
+that way — the GUI is Windows-only — but the CLI is enough to *extract* a package
+on macOS or Linux if you want to inspect one without booting Windows.
 
 See [PACKAGING.md](PACKAGING.md).
 

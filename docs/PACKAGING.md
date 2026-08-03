@@ -17,8 +17,15 @@ than start empty.
 
 ## 1. Back up the retail pack
 
-Over FTP, from `/user/addcont/CUSA46879/LS2025FRADLC0000/ac.pkg`. It is about
-1.3 GB. Keep this file — reinstalling it is how you undo everything.
+With the console on and GoldHEN's FTP server running, `curl` (built into Windows
+10 and 11) pulls it straight down — replace the address with your console's:
+
+```bat
+curl -o ac-original.pkg "ftp://192.168.1.94:2121/user/addcont/CUSA46879/LS2025FRADLC0000/ac.pkg"
+```
+
+About 1.3 GB, so give it a few minutes. **Keep this file** — reinstalling it is how
+you undo everything.
 
 ## 2. Extract it
 

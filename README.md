@@ -26,6 +26,26 @@ UltraStar .txt + audio  ──letssing.py──▶  song pack folder  ──LibO
 | Runtime | Python 3.9+, no third-party packages |
 | Tools | FFmpeg, RAD Video Tools, LibOrbisPkg — see [docs/WINDOWS.md](docs/WINDOWS.md) |
 
+## Start here
+
+In order, on the Windows machine:
+
+1. Install Python, FFmpeg, RAD Video Tools and LibOrbisPkg —
+   [docs/WINDOWS.md](docs/WINDOWS.md).
+2. Clone this repo, then `python test_letssing.py`. Ten checks must pass; if they
+   do, the converter works and every remaining problem is a tooling problem.
+3. Clone <https://github.com/UltraStar-Deluxe/songs> for Creative Commons test
+   songs with audio included — about 580 MB.
+4. Convert one of them (Quickstart below) and confirm the seven files appear.
+5. Encode the staged video to Bink and check the header —
+   [docs/WINDOWS.md](docs/WINDOWS.md#rad-video-tools-bink-2). **This is the first
+   step that has never been tested.**
+6. Back up the retail DLC, rebuild it with your song, install, verify —
+   [docs/PACKAGING.md](docs/PACKAGING.md). **Nor has this one.**
+
+Steps 1–4 are known to work. Steps 5–6 are written from the format research in
+[docs/FORMATS.md](docs/FORMATS.md) and need a first run on hardware.
+
 ## Quickstart
 
 ```bat
