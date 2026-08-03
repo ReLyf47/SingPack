@@ -204,48 +204,17 @@ def render_lyrics(notes: list[dict], breaks: list[int]) -> list[str]:
     return out
 
 
-def build_segments(song: dict, clock, song_end: float
-                   ) -> list[tuple[float, float, str]]:
-    """Mark which stretches of the song belong to the second voice.
-
-    Retail duet charts tile the song with intervals whose value is "feat" over
-    the featured singer's parts and empty elsewhere. For a solo chart there is
-    one empty interval spanning everything.
-    """
-    if not is_duet(song):
-        return [(0.0, song_end, "")]
-
-    spans: list[tuple[float, str]] = []
-    for note in song["notes"]:
-        value = "feat" if note["player"] != 1 else ""
-        start = clock(note["start"])
-        if not spans or spans[-1][1] != value:
-            spans.append((start, value))
-
-    out = []
-    for index, (start, value) in enumerate(spans):
-        end = spans[index + 1][0] if index + 1 < len(spans) else song_end
-        if end > start:
-            out.append((start if index else 0.0, end, value))
-    return out
-
-
 def is_duet(song: dict) -> bool:
     return len({note["player"] for note in song["notes"]}) > 1
 
 
-def build_vxla(song: dict, clock, song_end: float, language: str,
-               bonus_notes: bool, player: int | None = None) -> str:
-    """Render the .vxla annotation file.
+def build_voice(notes: list[dict], breaks: list[int], clock, song_end: float,
+                bonus_notes: bool):
+    """Return the (pages, lyrics, notes_full) layers for one singer."""
+    if not notes:
+        return [], [], []
 
-    Layer set and formatting mirror the retail French song pack:
-    CRLF line endings, tab indentation, three decimals on every timestamp.
-    """
-    segments = build_segments(song, clock, song_end)
-    notes = song["notes"]
-    if player is not None:
-        notes = [n for n in notes if n["player"] == player] or notes
-    rendered = render_lyrics(notes, song["breaks"])
+    rendered = render_lyrics(notes, breaks)
     lyrics: list[tuple[float, float, str]] = []
     notes_full: list[tuple[float, float, str]] = []
 
@@ -266,15 +235,49 @@ def build_vxla(song: dict, clock, song_end: float, language: str,
         suffix = "#h" if (bonus_notes and note["kind"] in ("*", "G")) else ""
         notes_full.append((t1, t2, f"#p{midi}#.{rendered[index].strip()}{suffix}"))
 
-    pages = build_pages(notes, song["breaks"], clock, song_end)
+    return build_pages(notes, breaks, clock, song_end), lyrics, notes_full
+
+
+def build_vxla(song: dict, clock, song_end: float, language: str,
+               bonus_notes: bool, feat: bool = False) -> str:
+    """Render a .vxla annotation file.
+
+    The game ships two charts per song and they are not the same document:
+
+    * `vxla/<id>.vxla` is the solo chart and carries a `practice` layer.
+    * `vxla_feat/<id>_feat.vxla` drops `practice` and adds `pages2`, `lyrics2`
+      and `notes2_full` for a second singer. When a song has no second voice
+      those three layers are present but **empty** -- the retail packs never
+      invent one, so neither do we.
+
+    Formatting mirrors the retail files: CRLF, tab indentation, three decimals.
+    """
+    breaks = song["breaks"]
+    duet = is_duet(song)
+    voice1 = [n for n in song["notes"] if n["player"] == 1] if duet else song["notes"]
+    voice2 = [n for n in song["notes"] if n["player"] != 1] if duet else []
+
+    pages, lyrics, notes_full = build_voice(voice1, breaks, clock, song_end,
+                                            bonus_notes)
 
     parts = ['<?xml version="1.0" encoding="UTF-8"?>\r\n\r\n',
              '<AnnotationFile version="3.0">\r\n']
-    parts.append(interval_layer("segments", segments))
-    parts.append(interval_layer("practice", [(0.0, song_end, "practice")]))
+    # `segments` cuts the song into sections and tags some of them "feat".
+    # What earns that tag is not understood -- solo songs carry it too, so it
+    # is not the second voice. Leaving every section untagged is the safe
+    # reading; see docs/FORMATS.md.
+    parts.append(interval_layer("segments", [(0.0, song_end, "")]))
+    if not feat:
+        parts.append(interval_layer("practice", [(0.0, song_end, "practice")]))
     parts.append(interval_layer("pages", pages))
     parts.append(interval_layer("lyrics", lyrics))
     parts.append(interval_layer("notes_full", notes_full))
+    if feat:
+        pages2, lyrics2, notes2 = build_voice(voice2, breaks, clock, song_end,
+                                              bonus_notes)
+        parts.append(interval_layer("pages2", pages2))
+        parts.append(interval_layer("lyrics2", lyrics2))
+        parts.append(interval_layer("notes2_full", notes2))
     parts.append(interval_layer("language", [(0.0, song_end, language)]))
     parts.append("</AnnotationFile>\r\n")
     return "".join(parts)
@@ -533,17 +536,14 @@ def cmd_add(args) -> int:
              "-frames:v", "1", "-pix_fmt", "rgb24", str(cover_dst)])
         print("    no #COVER, wrote a solid placeholder")
 
-    print("  vxla" + ("  (P1 -> vxla, P2 -> vxla_feat)" if duet else ""))
+    print("  vxla" + ("  (P2 -> the *2 layers of _feat)" if duet
+                      else "  (_feat second-voice layers left empty)"))
     language = (tags.get("LANGUAGE") or args.language).lower()
     bonus = not args.no_bonus_notes
-
-    def chart(player):
-        return build_vxla(song, clock, song_end, language, bonus, player)
-
-    (songs / "vxla" / f"{song_id}.vxla").write_bytes(chart(1 if duet else None)
-                                                     .encode("utf-8"))
+    (songs / "vxla" / f"{song_id}.vxla").write_bytes(
+        build_vxla(song, clock, song_end, language, bonus).encode("utf-8"))
     (songs / "vxla_feat" / f"{song_id}_feat.vxla").write_bytes(
-        chart(2 if duet else None).encode("utf-8"))
+        build_vxla(song, clock, song_end, language, bonus, feat=True).encode("utf-8"))
 
     print("  beats")
     beats = build_beats(song_id, parse_number(tags["BPM"]), duration)

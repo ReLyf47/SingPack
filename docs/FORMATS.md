@@ -166,18 +166,45 @@ is used in preference to the last note; `#VIDEO` sometimes holds a streaming
 descriptor such as `v=Y1sWOW23md0,co=...,bg=...` rather than a filename, in which
 case there is no local video to convert.
 
-### Duets
+### The two charts per song
 
-An UltraStar duet chart splits its notes with `P1` and `P2` marker lines. Let's
-Sing keeps the two voices in separate files:
+`vxla/` and `vxla_feat/` are **not the same document with different contents** —
+they carry different layer sets.
 
-| | |
-|---|---|
-| `vxla/<id>.vxla` | the `P1` notes |
-| `vxla_feat/<id>_feat.vxla` | the `P2` notes |
-| `segments` | identical in both, `feat` over the stretches `P2` sings |
+| | `vxla/<id>.vxla` | `vxla_feat/<id>_feat.vxla` |
+|---|---|---|
+| `practice` | yes | no |
+| `pages` `lyrics` `notes_full` | first voice | first voice, identical |
+| `pages2` `lyrics2` `notes2_full` | absent | second voice |
 
-Solo charts get the same chart in both files and a single empty segment.
+The second voice lives in the `*2` layers of the `_feat` file, not in a separate
+file. **When a song has no second voice those three layers are present and
+empty** — retail packs never duplicate the first voice into them.
+
+Verified on the retail pack: `PopcornSale_feat.vxla` is 87 bytes larger than
+`PopcornSale.vxla`, the difference being exactly the dropped `practice` layer and
+three empty `*2` layers. `CEstLaVieMIK_feat.vxla` is 33 KB larger and its `*2`
+layers hold 256 notes against the first voice's 533 — so a second voice *adds*
+material rather than splitting what the first voice sings.
+
+Layer order within a file is not significant: two retail `_feat` files list the
+`*2` layers in different orders.
+
+An UltraStar duet chart splits its notes with `P1` and `P2` marker lines, which
+map onto the first voice and the `*2` layers respectively.
+
+### What `segments` is not
+
+`segments` tiles the song into sections — 9 to 17 of them, each covering several
+lyric lines — and tags some of them `feat`. **It is not the second voice.** Solo
+songs carry `feat` sections too: `PopcornSale` has three despite empty `*2`
+layers, and every tagged section is full of notes rather than being an
+instrumental break.
+
+What earns a section that tag is unresolved. `letssing.py` emits one untagged
+section spanning the song, which is a valid shape — untagged sections are the
+majority in retail files — but it means a converted song will not reproduce
+whatever behaviour the tag drives.
 
 ## `beats/<id>.json`
 

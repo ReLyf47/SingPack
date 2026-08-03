@@ -83,10 +83,17 @@ see [docs/PACKAGING.md](docs/PACKAGING.md).
 
 plus one entry appended to the catalog (`songs_fr.json` by default).
 
+The two `.vxla` files are different documents, not copies: `vxla/` is the solo
+chart, `vxla_feat/` drops its `practice` layer and adds `pages2` / `lyrics2` /
+`notes2_full` for a second singer.
+
 **Duets** are handled: a chart split with `P1` / `P2` markers puts the first voice
-in `vxla/` and the second in `vxla_feat/`, and marks the second voice's stretches
-in the `segments` layer. Pass `--coop` so the catalog advertises it. Bracketed
-markers in the title are dropped, so `Eté 90 [DUET]` is listed as `Eté 90`.
+in the usual layers and the second in the `*2` layers of the `_feat` file. Pass
+`--coop` so the catalog advertises it. Bracketed markers in the title are dropped,
+so `Eté 90 [DUET]` is listed as `Eté 90`.
+
+**Songs with no second voice get empty `*2` layers**, which is what the retail
+packs do — the first voice is never duplicated into them.
 
 ### Size
 

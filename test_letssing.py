@@ -165,26 +165,59 @@ def parse_duet():
         return letssing.parse_ultrastar(path)
 
 
+def layer_names(vxla):
+    return re.findall(r'<IntervalLayer datatype="STRING" name="([^"]+)">', vxla)
+
+
 def test_duet_split():
     song = parse_duet()
     assert letssing.is_duet(song)
     assert [n["player"] for n in song["notes"]] == [1, 1, 2, 2]
 
     clock = letssing.make_clock(song["tags"])
-    main = letssing.build_vxla(song, clock, 8.0, "english", True, player=1)
-    feat = letssing.build_vxla(song, clock, 8.0, "english", True, player=2)
+    main = letssing.build_vxla(song, clock, 8.0, "english", True)
+    feat = letssing.build_vxla(song, clock, 8.0, "english", True, feat=True)
 
+    # the solo chart carries only the first voice
     assert [v for _, _, v in intervals(main, "lyrics")] == ["One ", "sings"]
-    assert [v for _, _, v in intervals(feat, "lyrics")] == ["Two ", "answers"]
+    assert "lyrics2" not in main
 
-    # P2 comes in at beat 8, which at 120 BPM is one second in
-    assert intervals(main, "segments") == [
-        ("0.000", "1.000", ""), ("1.000", "8.000", "feat")]
-    # both charts describe the same song, so segments must agree
-    assert intervals(feat, "segments") == intervals(main, "segments")
+    # the feat chart carries voice one as usual and voice two in the *2 layers
+    assert [v for _, _, v in intervals(feat, "lyrics")] == ["One ", "sings"]
+    assert [v for _, _, v in intervals(feat, "lyrics2")] == ["Two ", "answers"]
+    assert [v for _, _, v in intervals(feat, "notes2_full")] == [
+        "#p64#.Two", "#p65#.answers"]
 
 
-def test_solo_has_one_empty_segment():
+def test_layer_sets_match_retail():
+    """vxla has practice and no second voice; _feat is the other way round."""
+    song = parse_sample()
+    clock = letssing.make_clock(song["tags"])
+    main = letssing.build_vxla(song, clock, 5.5, "french", True)
+    feat = letssing.build_vxla(song, clock, 5.5, "french", True, feat=True)
+
+    assert layer_names(main) == [
+        "segments", "practice", "pages", "lyrics", "notes_full", "language"]
+    assert layer_names(feat) == [
+        "segments", "pages", "lyrics", "notes_full",
+        "pages2", "lyrics2", "notes2_full", "language"]
+
+
+def test_solo_leaves_second_voice_empty():
+    """A song with no second singer gets empty *2 layers, not a copy."""
+    song = parse_sample()
+    clock = letssing.make_clock(song["tags"])
+    feat = letssing.build_vxla(song, clock, 5.5, "french", True, feat=True)
+
+    assert intervals(feat, "lyrics2") == []
+    assert intervals(feat, "notes2_full") == []
+    assert intervals(feat, "pages2") == []
+    # and the empty layer still renders the way the retail files do
+    assert ('\t<IntervalLayer datatype="STRING" name="lyrics2">\r\n'
+            '\t</IntervalLayer>\r\n') in feat
+
+
+def test_segments_left_untagged():
     song = parse_sample()
     clock = letssing.make_clock(song["tags"])
     vxla = letssing.build_vxla(song, clock, 5.5, "french", bonus_notes=True)
