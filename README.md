@@ -83,6 +83,11 @@ see [docs/PACKAGING.md](docs/PACKAGING.md).
 
 plus one entry appended to the catalog (`songs_fr.json` by default).
 
+**Duets** are handled: a chart split with `P1` / `P2` markers puts the first voice
+in `vxla/` and the second in `vxla_feat/`, and marks the second voice's stretches
+in the `segments` layer. Pass `--coop` so the catalog advertises it. Bracketed
+markers in the title are dropped, so `Eté 90 [DUET]` is listed as `Eté 90`.
+
 ### Size
 
 The Bink video is about 50 MB per song and everything else is about 5 MB. With no

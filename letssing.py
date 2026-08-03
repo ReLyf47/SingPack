@@ -43,6 +43,8 @@ THEMES = ("Love", "Deep", "Party")
 # UltraStar note types. '-' line breaks and 'E' are handled separately.
 NOTE_RE = re.compile(r"^([:*FRG])\s+(-?\d+)\s+(\d+)\s+(-?\d+)\s(.*)$")
 BREAK_RE = re.compile(r"^-\s+(-?\d+)")
+# Duets split the chart with P1 / P2 markers; notes after one belong to that voice.
+PLAYER_RE = re.compile(r"^P\s*(\d+)\s*$")
 
 # UltraStar pitch 0 is middle C, which is MIDI note 60.
 MIDI_OFFSET = 60
@@ -76,6 +78,7 @@ def parse_ultrastar(path: Path) -> dict:
     tags: dict[str, str] = {}
     notes: list[dict] = []
     breaks: list[int] = []
+    player = 1
 
     for line in read_text(path).splitlines():
         if not line.strip():
@@ -83,6 +86,10 @@ def parse_ultrastar(path: Path) -> dict:
         if line.startswith("#"):
             key, _, value = line[1:].partition(":")
             tags[key.strip().upper()] = value.strip()
+            continue
+        match = PLAYER_RE.match(line)
+        if match:
+            player = int(match.group(1))
             continue
         if line.startswith("E"):
             break
@@ -95,6 +102,7 @@ def parse_ultrastar(path: Path) -> dict:
                 "length": int(length),
                 "pitch": int(pitch),
                 "text": text,
+                "player": player,
             })
             continue
         match = BREAK_RE.match(line)
@@ -196,14 +204,47 @@ def render_lyrics(notes: list[dict], breaks: list[int]) -> list[str]:
     return out
 
 
+def build_segments(song: dict, clock, song_end: float
+                   ) -> list[tuple[float, float, str]]:
+    """Mark which stretches of the song belong to the second voice.
+
+    Retail duet charts tile the song with intervals whose value is "feat" over
+    the featured singer's parts and empty elsewhere. For a solo chart there is
+    one empty interval spanning everything.
+    """
+    if not is_duet(song):
+        return [(0.0, song_end, "")]
+
+    spans: list[tuple[float, str]] = []
+    for note in song["notes"]:
+        value = "feat" if note["player"] != 1 else ""
+        start = clock(note["start"])
+        if not spans or spans[-1][1] != value:
+            spans.append((start, value))
+
+    out = []
+    for index, (start, value) in enumerate(spans):
+        end = spans[index + 1][0] if index + 1 < len(spans) else song_end
+        if end > start:
+            out.append((start if index else 0.0, end, value))
+    return out
+
+
+def is_duet(song: dict) -> bool:
+    return len({note["player"] for note in song["notes"]}) > 1
+
+
 def build_vxla(song: dict, clock, song_end: float, language: str,
-               bonus_notes: bool) -> str:
+               bonus_notes: bool, player: int | None = None) -> str:
     """Render the .vxla annotation file.
 
     Layer set and formatting mirror the retail French song pack:
     CRLF line endings, tab indentation, three decimals on every timestamp.
     """
+    segments = build_segments(song, clock, song_end)
     notes = song["notes"]
+    if player is not None:
+        notes = [n for n in notes if n["player"] == player] or notes
     rendered = render_lyrics(notes, song["breaks"])
     lyrics: list[tuple[float, float, str]] = []
     notes_full: list[tuple[float, float, str]] = []
@@ -229,7 +270,7 @@ def build_vxla(song: dict, clock, song_end: float, language: str,
 
     parts = ['<?xml version="1.0" encoding="UTF-8"?>\r\n\r\n',
              '<AnnotationFile version="3.0">\r\n']
-    parts.append(interval_layer("segments", [(0.0, song_end, "")]))
+    parts.append(interval_layer("segments", segments))
     parts.append(interval_layer("practice", [(0.0, song_end, "practice")]))
     parts.append(interval_layer("pages", pages))
     parts.append(interval_layer("lyrics", lyrics))
@@ -347,6 +388,11 @@ def encode_bink(bink_exe: str, src: Path, dst: Path) -> None:
 # ------------------------------------------------------------------- pack
 
 
+def clean_title(title: str) -> str:
+    """Drop the bracketed markers USDB charts append, e.g. 'Eté 90 [DUET]'."""
+    return re.sub(r"\s*\[[^\]]*\]", "", title).strip() or title.strip()
+
+
 def song_id_from_title(title: str) -> str:
     """'C'est la Vie (MIK)' -> 'CEstLaVieMIK', matching retail ids."""
     plain = unicodedata.normalize("NFKD", title)
@@ -427,6 +473,10 @@ def resolve_asset(tags: dict, key: str, txt_path: Path, override: str | None):
     name = tags.get(key)
     if not name:
         return None
+    # USDB writes streaming descriptors here, e.g. "#VIDEO:v=Y1sWOW23md0,co=..."
+    # rather than a filename. Nothing local to use.
+    if "=" in name and "," in name:
+        return None
     path = txt_path.parent / name
     return path if path.exists() else None
 
@@ -449,13 +499,19 @@ def cmd_add(args) -> int:
     cover_src = resolve_asset(tags, "COVER", txt, args.cover)
     video_src = resolve_asset(tags, "VIDEO", txt, args.video)
 
-    song_id = args.id or song_id_from_title(tags["TITLE"])
+    title = clean_title(tags["TITLE"])
+    song_id = args.id or song_id_from_title(title)
     duration = probe_duration(audio_src)
-    last_note = song["notes"][-1]
-    song_end = min(clock(last_note["start"] + last_note["length"]) + 1.0, duration)
+    if tags.get("END"):
+        song_end = min(parse_number(tags["END"]) / 1000.0, duration)
+    else:
+        last_note = song["notes"][-1]
+        song_end = min(clock(last_note["start"] + last_note["length"]) + 1.0, duration)
     songs = pack / "Songs"
+    duet = is_duet(song)
 
-    print(f"[{song_id}] {tags['ARTIST']} - {tags['TITLE']}  ({duration:.1f}s)")
+    print(f"[{song_id}] {tags['ARTIST']} - {title}  ({duration:.1f}s)"
+          + ("  duet" if duet else ""))
 
     print("  audio")
     encode_audio(ffmpeg, audio_src, songs / "audio" / f"{song_id}.ogg")
@@ -477,11 +533,17 @@ def cmd_add(args) -> int:
              "-frames:v", "1", "-pix_fmt", "rgb24", str(cover_dst)])
         print("    no #COVER, wrote a solid placeholder")
 
-    print("  vxla")
+    print("  vxla" + ("  (P1 -> vxla, P2 -> vxla_feat)" if duet else ""))
     language = (tags.get("LANGUAGE") or args.language).lower()
-    vxla = build_vxla(song, clock, song_end, language, not args.no_bonus_notes)
-    (songs / "vxla" / f"{song_id}.vxla").write_bytes(vxla.encode("utf-8"))
-    (songs / "vxla_feat" / f"{song_id}_feat.vxla").write_bytes(vxla.encode("utf-8"))
+    bonus = not args.no_bonus_notes
+
+    def chart(player):
+        return build_vxla(song, clock, song_end, language, bonus, player)
+
+    (songs / "vxla" / f"{song_id}.vxla").write_bytes(chart(1 if duet else None)
+                                                     .encode("utf-8"))
+    (songs / "vxla_feat" / f"{song_id}_feat.vxla").write_bytes(
+        chart(2 if duet else None).encode("utf-8"))
 
     print("  beats")
     beats = build_beats(song_id, parse_number(tags["BPM"]), duration)
@@ -507,7 +569,7 @@ def cmd_add(args) -> int:
     catalog["songs"].append({
         "id": song_id,
         "artist": tags["ARTIST"],
-        "title": tags["TITLE"],
+        "title": title,
         "gender": args.gender,
         "year": int(tags.get("YEAR") or args.year),
         "timeless": "Timeless" if args.timeless else "",

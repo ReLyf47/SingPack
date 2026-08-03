@@ -143,6 +143,61 @@ def test_leading_space_convention():
     assert values[2] == "world"
 
 
+DUET_SAMPLE = "\n".join([
+    "#TITLE:Together [DUET]",
+    "#ARTIST:Two Voices",
+    "#BPM:120",
+    "#GAP:0",
+    "P1",
+    ": 0 4 0 One" + " ",
+    ": 4 4 2 sings",
+    "P2",
+    ": 8 4 4 Two" + " ",
+    ": 12 4 5 answers",
+    "E",
+]) + "\n"
+
+
+def parse_duet():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "song.txt"
+        path.write_text(DUET_SAMPLE, encoding="utf-8")
+        return letssing.parse_ultrastar(path)
+
+
+def test_duet_split():
+    song = parse_duet()
+    assert letssing.is_duet(song)
+    assert [n["player"] for n in song["notes"]] == [1, 1, 2, 2]
+
+    clock = letssing.make_clock(song["tags"])
+    main = letssing.build_vxla(song, clock, 8.0, "english", True, player=1)
+    feat = letssing.build_vxla(song, clock, 8.0, "english", True, player=2)
+
+    assert [v for _, _, v in intervals(main, "lyrics")] == ["One ", "sings"]
+    assert [v for _, _, v in intervals(feat, "lyrics")] == ["Two ", "answers"]
+
+    # P2 comes in at beat 8, which at 120 BPM is one second in
+    assert intervals(main, "segments") == [
+        ("0.000", "1.000", ""), ("1.000", "8.000", "feat")]
+    # both charts describe the same song, so segments must agree
+    assert intervals(feat, "segments") == intervals(main, "segments")
+
+
+def test_solo_has_one_empty_segment():
+    song = parse_sample()
+    clock = letssing.make_clock(song["tags"])
+    vxla = letssing.build_vxla(song, clock, 5.5, "french", bonus_notes=True)
+    assert intervals(vxla, "segments") == [("0.000", "5.500", "")]
+
+
+def test_clean_title():
+    assert letssing.clean_title("Eté 90 [DUET]") == "Eté 90"
+    assert letssing.clean_title("Libre") == "Libre"
+    # a title that is nothing but a marker keeps its original text
+    assert letssing.clean_title("[DUET]") == "[DUET]"
+
+
 def test_vxla_without_bonus_notes():
     song = parse_sample()
     clock = letssing.make_clock(song["tags"])

@@ -106,7 +106,7 @@ exactly three decimals. Apostrophes are left unescaped in attribute values.
 
 | Name | Content |
 |---|---|
-| `segments` | structural sections; value `feat` marks the featured-artist part, otherwise empty |
+| `segments` | tiles the song; value `feat` marks the second voice's parts, otherwise empty |
 | `practice` | region offered in practice mode |
 | `pages` | one interval per displayed lyric line, tiling the whole song from 0 |
 | `lyrics` | one interval per syllable, see the spacing rule below |
@@ -159,6 +159,25 @@ MIDI    = ultrastar_pitch + 60          # UltraStar pitch 0 is middle C
 | `G` golden rap | note with `#h` |
 | `F` freestyle | `#p<MIDI>#.-`, omitted from `lyrics` |
 | `-` line break | boundary between two `pages` intervals |
+| `P1` / `P2` | see duets below |
+
+Other UltraStar tags worth knowing: `#END` gives the song end in milliseconds and
+is used in preference to the last note; `#VIDEO` sometimes holds a streaming
+descriptor such as `v=Y1sWOW23md0,co=...,bg=...` rather than a filename, in which
+case there is no local video to convert.
+
+### Duets
+
+An UltraStar duet chart splits its notes with `P1` and `P2` marker lines. Let's
+Sing keeps the two voices in separate files:
+
+| | |
+|---|---|
+| `vxla/<id>.vxla` | the `P1` notes |
+| `vxla_feat/<id>_feat.vxla` | the `P2` notes |
+| `segments` | identical in both, `feat` over the stretches `P2` sings |
+
+Solo charts get the same chart in both files and a single empty segment.
 
 ## `beats/<id>.json`
 
