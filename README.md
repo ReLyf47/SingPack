@@ -87,11 +87,23 @@ The catalog fields are closed enumerations. `letssing.py add` validates them:
 
 ## Where to get songs
 
-- <https://usdb.animux.de> — the large UltraStar database
+For testing, <https://github.com/UltraStar-Deluxe/songs> is the best starting
+point: 39 songs under Creative Commons licences, audio and cover art included, so
+you can build a working pack without touching anything you would not be allowed to
+redistribute.
+
+For a real library:
+
+- <https://usdb.animux.de> — the large UltraStar database (account required)
 - <https://ultrastar-es.org>
 
-You supply the audio yourself. UltraStar text files are note charts; they do not
-contain music.
+These distribute note charts only. UltraStar text files contain timings, pitches
+and lyrics — never the music. You supply the audio.
+
+Bonus notes come from the chart, so how many a song has depends on whoever wrote
+it. The Creative Commons charts are sparse (5% of notes in the demo song) while
+retail Let's Sing charts run 37–60%. Nothing is broken if a converted song feels
+stingy with bonus points; the source chart simply marked few golden notes.
 
 ## Layout
 

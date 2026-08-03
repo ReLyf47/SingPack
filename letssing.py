@@ -163,6 +163,39 @@ def build_pages(notes: list[dict], breaks: list[int], clock, song_end: float):
             if boundaries[i + 1] > boundaries[i]]
 
 
+def render_lyrics(notes: list[dict], breaks: list[int]) -> list[str]:
+    """Convert UltraStar syllable spacing to the Let's Sing convention.
+
+    UltraStar marks a new word with a *leading* space on the syllable, and some
+    writers use a trailing space instead. Let's Sing only ever uses a trailing
+    space, and never puts one on the last syllable of a displayed line -- both
+    verified against the retail French pack, 0 leading spaces in 355 syllables
+    and 0 trailing spaces on 60 line endings.
+    """
+    ordered = sorted(breaks)
+
+    def page_of(note: dict) -> int:
+        page = 0
+        for beat in ordered:
+            if note["start"] >= beat:
+                page += 1
+        return page
+
+    def starts_word(i: int) -> bool:
+        if i == 0:
+            return True
+        return notes[i]["text"].startswith(" ") or notes[i - 1]["text"].endswith(" ")
+
+    out = []
+    for i, note in enumerate(notes):
+        text = note["text"].strip()
+        following = i + 1 < len(notes)
+        if following and starts_word(i + 1) and page_of(notes[i + 1]) == page_of(note):
+            text += " "
+        out.append(text)
+    return out
+
+
 def build_vxla(song: dict, clock, song_end: float, language: str,
                bonus_notes: bool) -> str:
     """Render the .vxla annotation file.
@@ -171,10 +204,11 @@ def build_vxla(song: dict, clock, song_end: float, language: str,
     CRLF line endings, tab indentation, three decimals on every timestamp.
     """
     notes = song["notes"]
+    rendered = render_lyrics(notes, song["breaks"])
     lyrics: list[tuple[float, float, str]] = []
     notes_full: list[tuple[float, float, str]] = []
 
-    for note in notes:
+    for index, note in enumerate(notes):
         t1 = clock(note["start"])
         t2 = clock(note["start"] + note["length"])
         midi = note["pitch"] + MIDI_OFFSET
@@ -185,11 +219,11 @@ def build_vxla(song: dict, clock, song_end: float, language: str,
             notes_full.append((t1, t2, f"#p{midi}#.-"))
             continue
 
-        lyrics.append((t1, t2, note["text"]))
+        lyrics.append((t1, t2, rendered[index]))
         # '#h' highlights a lyric as a bonus note, worth extra points when hit.
         # UltraStar calls these golden notes: '*' sung, 'G' rapped.
         suffix = "#h" if (bonus_notes and note["kind"] in ("*", "G")) else ""
-        notes_full.append((t1, t2, f"#p{midi}#.{note['text'].strip()}{suffix}"))
+        notes_full.append((t1, t2, f"#p{midi}#.{rendered[index].strip()}{suffix}"))
 
     pages = build_pages(notes, song["breaks"], clock, song_end)
 

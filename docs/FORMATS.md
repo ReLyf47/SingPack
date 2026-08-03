@@ -109,9 +109,23 @@ exactly three decimals. Apostrophes are left unescaped in attribute values.
 | `segments` | structural sections; value `feat` marks the featured-artist part, otherwise empty |
 | `practice` | region offered in practice mode |
 | `pages` | one interval per displayed lyric line, tiling the whole song from 0 |
-| `lyrics` | one interval per syllable, value is the syllable **with** its trailing space when the word ends |
+| `lyrics` | one interval per syllable, see the spacing rule below |
 | `notes_full` | one interval per scored note, see below |
 | `language` | one interval spanning the song, e.g. `french` |
+
+### Syllable spacing
+
+The two formats mark word boundaries in opposite places, and getting this wrong
+runs every word of a song together.
+
+- **UltraStar** puts a *leading* space on the syllable that starts a new word.
+  Some writers use a trailing space on the syllable that ends one instead.
+- **Let's Sing** only ever uses a *trailing* space, and never puts one on the
+  last syllable of a displayed line.
+
+Measured over the retail French pack: 0 leading spaces in 355 syllables, and 0
+trailing spaces across 60 line endings. `render_lyrics` in `letssing.py`
+normalises either input convention onto this one.
 
 ### `notes_full` values
 

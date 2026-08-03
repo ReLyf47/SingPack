@@ -108,6 +108,41 @@ def test_vxla():
     assert intervals(vxla, "language") == [("0.000", "5.500", "french")]
 
 
+LEADING_SPACE_SAMPLE = "\n".join([
+    "#TITLE:Spacing",
+    "#ARTIST:Test",
+    "#BPM:120",
+    "#GAP:0",
+    ": 0 4 0 Hel",       # real UltraStar files mark a new word with a
+    ": 4 4 0 lo",        # LEADING space, which Let's Sing never uses
+    ": 8 4 0  world",
+    "- 16",
+    ": 20 4 0  Bye",
+    "E",
+]) + "\n"
+
+
+def test_leading_space_convention():
+    """UltraStar puts the space before a word, Let's Sing puts it after."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "song.txt"
+        path.write_text(LEADING_SPACE_SAMPLE, encoding="utf-8")
+        song = letssing.parse_ultrastar(path)
+
+    rendered = letssing.render_lyrics(song["notes"], song["breaks"])
+    # "Hel" + "lo" form one word, so the space lands after "lo"
+    assert rendered == ["Hel", "lo ", "world", "Bye"], rendered
+
+    clock = letssing.make_clock(song["tags"])
+    vxla = letssing.build_vxla(song, clock, 12.0, "english", bonus_notes=True)
+    values = [v for _, _, v in intervals(vxla, "lyrics")]
+    assert values == ["Hel", "lo ", "world", "Bye"], values
+    # no leading spaces survive anywhere
+    assert not any(v.startswith(" ") for v in values)
+    # the last syllable of a line never carries a trailing space
+    assert values[2] == "world"
+
+
 def test_vxla_without_bonus_notes():
     song = parse_sample()
     clock = letssing.make_clock(song["tags"])
