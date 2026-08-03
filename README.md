@@ -1,0 +1,124 @@
+# Let's Sing 2025 — custom DLC song pack boilerplate
+
+Turn UltraStar karaoke songs into a **Let's Sing 2025** song pack you can install
+on a jailbroken PS4.
+
+The retail game ships its songs as ordinary DLC. This repo rebuilds that DLC with
+your own songs in it, so you keep the game's microphone handling, scoring, duet
+modes and UI — you only swap the song library.
+
+Everything here was reverse-engineered from the retail French song pack
+(`EP3617-CUSA46879_00-LS2025FRADLC0000`). No file format is encrypted or
+checksummed: `.vxla` note charts are plain XML, the song catalog is plain JSON.
+See [docs/FORMATS.md](docs/FORMATS.md).
+
+```
+UltraStar .txt + audio  ──letssing.py──▶  song pack folder  ──LibOrbisPkg──▶  ac.pkg  ──▶  PS4
+```
+
+## Requirements
+
+| | |
+|---|---|
+| Target | Let's Sing 2025, title `CUSA46879`, installed as FPKG |
+| Console | PS4 with GoldHEN, FTP server enabled (port 2121) |
+| Build host | Windows (RAD Video Tools and LibOrbisPkg are Windows-only) |
+| Runtime | Python 3.9+, no third-party packages |
+| Tools | FFmpeg, RAD Video Tools, LibOrbisPkg — see [docs/WINDOWS.md](docs/WINDOWS.md) |
+
+## Quickstart
+
+```bat
+:: 1. create an empty pack that reuses the French DLC's content id
+python letssing.py init mypack
+
+:: 2. add songs, one UltraStar .txt at a time
+python letssing.py add "songs\Queen - Bohemian Rhapsody\song.txt" --pack mypack ^
+    --gender Men --genre Rock --difficulty Hard
+
+:: 3. verify every song has all seven files and a catalog entry
+python letssing.py check mypack
+```
+
+On Windows you can also **drag an UltraStar `.txt` onto `build.bat`** — it runs
+step 2 against the `mypack` folder with default metadata.
+
+Then package `mypack` into an installable `ac.pkg`:
+see [docs/PACKAGING.md](docs/PACKAGING.md).
+
+## What a song is made of
+
+`letssing.py add` produces seven files per song, named after a derived song id
+(`Dernière Danse` → `DerniereDanse`):
+
+| Path | Format | From |
+|---|---|---|
+| `Songs/audio/<id>.ogg` | Vorbis, 48 kHz stereo | `#MP3` |
+| `Songs/audio_preview/<id>_preview.ogg` | 30 s excerpt | `#MP3` |
+| `Songs/beats/<id>.json` | beat grid + spectrum config | `#BPM` |
+| `Songs/covers/<id>.png` | 512×512 RGB | `#COVER` |
+| `Songs/videos/<id>.bk2` | Bink 2, 1280×720, 25 fps | `#VIDEO` or a solid colour |
+| `Songs/vxla/<id>.vxla` | note chart, XML | note lines |
+| `Songs/vxla_feat/<id>_feat.vxla` | second voice | copy of the above |
+
+plus one entry appended to the catalog (`songs_fr.json` by default).
+
+### Size
+
+The Bink video is about 50 MB per song and everything else is about 5 MB. With no
+`#VIDEO` the script renders a solid-colour background instead, which keeps a song
+near 5 MB — 200 songs in 1 GB rather than 11 GB. Pass `--video-color` to pick the
+colour, or `--video` to supply your own clip.
+
+## Metadata
+
+The catalog fields are closed enumerations. `letssing.py add` validates them:
+
+| Field | Values |
+|---|---|
+| `gender` | `Women` `Men` `Both` |
+| `difficulty` | `VeryEasy` `Easy` `Medium` `Hard` `VeryHard` |
+| `genre` | `Pop` `Rock` `Ballad` |
+| `theme` | `Love` `Deep` `Party` |
+| `timeless` | `--timeless` sets it |
+| `coopfriendly` | `--coop` sets it |
+
+`year` and `language` come from `#YEAR` and `#LANGUAGE` when present.
+
+## Where to get songs
+
+- <https://usdb.animux.de> — the large UltraStar database
+- <https://ultrastar-es.org>
+
+You supply the audio yourself. UltraStar text files are note charts; they do not
+contain music.
+
+## Layout
+
+```
+letssing.py           the converter and pack manager
+test_letssing.py      self-check, run it after touching the converter
+build.bat             Windows drag-and-drop wrapper
+docs/FORMATS.md       reverse-engineered file formats
+docs/WINDOWS.md       toolchain setup
+docs/PACKAGING.md     building and installing ac.pkg
+```
+
+Run the self-check with:
+
+```bat
+python test_letssing.py
+```
+
+## Status
+
+The converter and the format documentation are complete and tested. The
+packaging step is documented but has not yet been round-tripped on hardware —
+treat [docs/PACKAGING.md](docs/PACKAGING.md) as a procedure to verify, not as a
+proven recipe.
+
+## Legal
+
+For adding your own music to a game you own, on a console you own. Do not
+redistribute packs containing copyrighted recordings, and do not redistribute
+the retail songs extracted from official DLC.

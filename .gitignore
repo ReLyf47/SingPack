@@ -1,0 +1,12 @@
+# Song packs: media only, never commit copyrighted audio or video
+mypack/
+extracted/
+*.pkg
+*.bk2
+*.ogg
+*.avi
+_stage/
+
+__pycache__/
+*.pyc
+.DS_Store

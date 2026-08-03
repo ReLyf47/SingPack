@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Self-check for the UltraStar -> Let's Sing conversion.
+
+    python test_letssing.py
+
+Covers the parts that are pure logic: parsing, beat/second maths, pitch
+mapping and .vxla rendering. Media encoding is ffmpeg's problem, not ours.
+"""
+
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+import letssing
+
+# Built line by line so the significant trailing spaces survive editors and
+# linters that trim them. In UltraStar a trailing space ends a word.
+SAMPLE = "\n".join([
+    "#TITLE:C'est la Vie (MIK)",
+    "#ARTIST:Some & Artist",
+    "#LANGUAGE:French",
+    "#YEAR:2021",
+    "#BPM:120",
+    "#GAP:1000",
+    ": 0 4 0 Hel",
+    ": 4 4 2 lo" + " ",
+    "* 8 8 4 world" + " ",
+    "- 16",
+    "F 20 4 0 -",
+    ": 24 4 0 Bye",
+    "E",
+]) + "\n"
+
+
+def parse_sample():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "song.txt"
+        path.write_text(SAMPLE, encoding="utf-8")
+        return letssing.parse_ultrastar(path)
+
+
+def intervals(vxla, layer):
+    body = re.search(
+        r'name="%s"[^>]*>(.*?)</IntervalLayer>' % layer, vxla, re.S).group(1)
+    return re.findall(r'<Interval t1="([^"]+)" t2="([^"]+)" value="([^"]*)" />', body)
+
+
+def test_parsing():
+    song = parse_sample()
+    assert song["tags"]["BPM"] == "120"
+    assert song["tags"]["TITLE"] == "C'est la Vie (MIK)"
+    assert len(song["notes"]) == 5, song["notes"]
+    assert song["breaks"] == [16]
+    # trailing spaces are significant: they separate words in the lyrics layer
+    assert song["notes"][1]["text"] == "lo "
+    assert song["notes"][2]["kind"] == "*"
+    assert song["notes"][3]["kind"] == "F"
+
+
+def test_clock():
+    song = parse_sample()
+    clock = letssing.make_clock(song["tags"])
+    # 120 BPM -> a sixteenth-note beat is 125ms, offset by #GAP of 1000ms
+    assert abs(clock(0) - 1.0) < 1e-9
+    assert abs(clock(4) - 1.5) < 1e-9
+    assert abs(clock(32) - 5.0) < 1e-9
+
+
+def test_decimal_comma():
+    assert letssing.parse_number("123,45") == 123.45
+    assert letssing.parse_number(" 98.6 ") == 98.6
+
+
+def test_vxla():
+    song = parse_sample()
+    clock = letssing.make_clock(song["tags"])
+    vxla = letssing.build_vxla(song, clock, song_end=5.5,
+                               language="french", bonus_notes=True)
+
+    assert vxla.startswith('<?xml version="1.0" encoding="UTF-8"?>\r\n\r\n')
+    assert vxla.endswith("</AnnotationFile>\r\n")
+    # retail files are CRLF throughout, with tab indentation
+    assert "\n" not in vxla.replace("\r\n", ""), "found a bare LF"
+    assert '\t\t<Interval t1="1.000"' in vxla
+
+    lyrics = intervals(vxla, "lyrics")
+    notes = intervals(vxla, "notes_full")
+    # the freestyle note is scored but carries no lyric
+    assert len(lyrics) == 4, lyrics
+    assert len(notes) == 5, notes
+
+    assert lyrics[0] == ("1.000", "1.500", "Hel")
+    assert lyrics[1][2] == "lo "
+
+    # UltraStar pitch 0 is middle C == MIDI 60
+    assert notes[0][2] == "#p60#.Hel"
+    assert notes[1][2] == "#p62#.lo"
+    # golden notes become #h bonus notes
+    assert notes[2][2] == "#p64#.world#h"
+    # freestyle renders as a bare dash
+    assert notes[3][2] == "#p60#.-"
+
+    # pages tile the whole song, split at UltraStar line breaks
+    pages = intervals(vxla, "pages")
+    assert [p[:2] for p in pages] == [("0.000", "3.000"), ("3.000", "5.500")], pages
+
+    assert intervals(vxla, "language") == [("0.000", "5.500", "french")]
+
+
+def test_vxla_without_bonus_notes():
+    song = parse_sample()
+    clock = letssing.make_clock(song["tags"])
+    vxla = letssing.build_vxla(song, clock, 5.5, "french", bonus_notes=False)
+    assert "#h" not in vxla
+
+
+def test_xml_escaping():
+    assert letssing.xml_escape('a & b < c "d"') == "a &amp; b &lt; c &quot;d&quot;"
+    # the retail packs leave apostrophes raw, so we do too
+    assert letssing.xml_escape("C'est") == "C'est"
+
+
+def test_song_id():
+    assert letssing.song_id_from_title("C'est la Vie (MIK)") == "CEstLaVieMIK"
+    assert letssing.song_id_from_title("Dernière Danse") == "DerniereDanse"
+    assert letssing.song_id_from_title("Envole-moi") == "EnvoleMoi"
+    assert letssing.song_id_from_title("Good 4 U") == "Good4U"
+    assert letssing.song_id_from_title("Dépassé") == "Depasse"
+
+
+def test_beats():
+    beats = letssing.build_beats("Test", bpm=120.0, duration=10.0)
+    assert beats["song"] == "Test"
+    assert beats["bpm"] == [{"startTime": 0, "value": 120}]
+    # 120 BPM is a beat every half second
+    assert beats["beats"][:4] == [0.0, 0.5, 1.0, 1.5]
+    assert len(beats["beats"]) == 20
+
+
+def test_rejects_garbage():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "empty.txt"
+        path.write_text("#TITLE:x\n#ARTIST:y\n#BPM:120\n", encoding="utf-8")
+        try:
+            letssing.parse_ultrastar(path)
+        except letssing.BuildError:
+            return
+        raise AssertionError("expected BuildError on a song with no notes")
+
+
+if __name__ == "__main__":
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    for test in tests:
+        test()
+        print(f"ok  {test.__name__}")
+    print(f"\n{len(tests)} passed")
+    sys.exit(0)
