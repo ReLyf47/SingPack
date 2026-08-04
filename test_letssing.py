@@ -7,6 +7,8 @@ Covers the parts that are pure logic: parsing, beat/second maths, pitch
 mapping and .vxla rendering. Media encoding is ffmpeg's problem, not ours.
 """
 
+import argparse
+import json
 import re
 import sys
 import tempfile
@@ -301,6 +303,33 @@ def test_gp4_keeps_the_existing_content_id():
     assert 'content_id="EP1234-CUSA00001_00-OTHERDLC000000"' in gp4
     assert 'passcode="11111111111111111111111111111111"' in gp4
     assert "<volume_ts>2021-02-03 10:00:00</volume_ts>" in gp4
+
+
+def test_refuses_to_overwrite_an_existing_song():
+    """Two different songs can derive the same id; silence would lose one."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pack = Path(tmp) / "pack"
+        letssing.main(["init", str(pack)])
+        catalog = pack / "songs_fr.json"
+        data = json.loads(catalog.read_text(encoding="utf-8"))
+        data["songs"].append({"id": "DerniereDanse", "artist": "Kyo, Coeur de Pirate",
+                              "title": "Dernière Danse"})
+        catalog.write_text(json.dumps(data), encoding="utf-8")
+
+        song = Path(tmp) / "song.txt"
+        song.write_text("\n".join([
+            "#TITLE:Dernière danse", "#ARTIST:Kyo", "#BPM:120",
+            ": 0 4 0 x", "E"]) + "\n", encoding="utf-8")
+
+        try:
+            letssing.cmd_add(argparse.Namespace(
+                song=str(song), pack=str(pack), id=None, replace=False,
+                audio=None, cover=None, video=None))
+        except letssing.BuildError as exc:
+            assert "DerniereDanse" in str(exc)
+            assert "--replace" in str(exc)
+            return
+        raise AssertionError("expected BuildError on a colliding song id")
 
 
 def test_rejects_garbage():

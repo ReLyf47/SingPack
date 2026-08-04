@@ -495,11 +495,23 @@ def cmd_add(args) -> int:
     if not (pack / "name.txt").exists():
         raise BuildError(f"{pack} is not an initialised pack -- run 'init' first")
 
-    ffmpeg = require_ffmpeg()
     song = parse_ultrastar(txt)
     tags = song["tags"]
     clock = make_clock(tags)
+    title = clean_title(tags["TITLE"])
+    song_id = args.id or song_id_from_title(title)
 
+    # Checked before touching ffmpeg: two different songs can derive the same
+    # id -- "Dernière Danse" by Kyo collides with the retail pack's entry --
+    # and overwriting silently destroys the audio, chart and cover already there.
+    existing = {s["id"]: s for s in load_catalog(pack)["songs"]}
+    if song_id in existing and not args.replace:
+        other = existing[song_id]
+        raise BuildError(
+            f"{song_id} is already in this pack ({other['artist']} - {other['title']}). "
+            f"Pass --replace to overwrite it, or --id to give this song another name.")
+
+    ffmpeg = require_ffmpeg()
     audio_src = (resolve_asset(tags, "MP3", txt, args.audio)
                  or resolve_asset(tags, "AUDIO", txt, None))
     if audio_src is None:
@@ -507,8 +519,6 @@ def cmd_add(args) -> int:
     cover_src = resolve_asset(tags, "COVER", txt, args.cover)
     video_src = resolve_asset(tags, "VIDEO", txt, args.video)
 
-    title = clean_title(tags["TITLE"])
-    song_id = args.id or song_id_from_title(title)
     duration = probe_duration(audio_src)
     if tags.get("END"):
         song_end = min(parse_number(tags["END"]) / 1000.0, duration)
@@ -737,6 +747,8 @@ def main(argv=None) -> int:
     p.add_argument("song", help="path to the UltraStar .txt")
     p.add_argument("--pack", required=True)
     p.add_argument("--id", help="override the derived song id")
+    p.add_argument("--replace", action="store_true",
+                   help="overwrite a song already in the pack with this id")
     p.add_argument("--audio", help="override #MP3")
     p.add_argument("--cover", help="override #COVER")
     p.add_argument("--video", help="override #VIDEO")
