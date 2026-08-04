@@ -313,7 +313,10 @@ def build_beats(song_id: str, bpm: float, duration: float) -> dict:
 
 
 def run(cmd: list[str]) -> None:
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    # stdin=DEVNULL matters: ffmpeg reads stdin, and inside a `find | while read`
+    # loop it eats the caller's input, corrupting every other iteration.
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL)
     if result.returncode != 0:
         tail = result.stdout.decode("utf-8", "replace").strip().splitlines()[-15:]
         raise BuildError("command failed: " + " ".join(cmd) + "\n" + "\n".join(tail))
@@ -333,13 +336,15 @@ def probe_duration(path: Path) -> float:
         out = subprocess.run(
             [probe, "-v", "error", "-show_entries", "format=duration",
              "-of", "default=nw=1:nk=1", str(path)],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL)
         try:
             return float(out.stdout.decode().strip())
         except ValueError:
             pass
     out = subprocess.run([require_ffmpeg(), "-i", str(path)],
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         stdin=subprocess.DEVNULL)
     match = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)",
                       out.stdout.decode("utf-8", "replace"))
     if not match:
@@ -550,6 +555,10 @@ def cmd_add(args) -> int:
     (songs / "beats" / f"{song_id}.json").write_text(
         json.dumps(beats, indent=1, ensure_ascii=False), encoding="utf-8")
 
+    if args.no_video:
+        print("  video: skipped")
+        return finish(pack, song_id, tags, title, args)
+
     print("  video")
     stage_dir = pack / "_stage"
     stage_dir.mkdir(exist_ok=True)
@@ -564,6 +573,11 @@ def cmd_add(args) -> int:
         print(f"    no Bink encoder found; staged {staged}")
         print(f"    encode it to {bk2} with RAD Video Tools, see docs/WINDOWS.md")
 
+    return finish(pack, song_id, tags, title, args)
+
+
+def finish(pack: Path, song_id: str, tags: dict, title: str, args) -> int:
+    """Append or replace this song's catalog entry."""
     catalog = load_catalog(pack)
     catalog["songs"] = [s for s in catalog["songs"] if s["id"] != song_id]
     catalog["songs"].append({
@@ -731,6 +745,9 @@ def main(argv=None) -> int:
     p.add_argument("--video-color", default="0x1A1A2E",
                    help="background colour when there is no video (default: 0x1A1A2E)")
     p.add_argument("--bink-exe", help="path to the Bink 2 encoder")
+    p.add_argument("--no-video", action="store_true",
+                   help="ship no background video at all; keeps a song near 5 MB "
+                        "instead of 55 MB, but the game may require one")
     p.add_argument("--gender", default="Both", choices=GENDERS)
     p.add_argument("--difficulty", default="Medium", choices=DIFFICULTIES)
     p.add_argument("--genre", default="Pop", choices=GENRES)
