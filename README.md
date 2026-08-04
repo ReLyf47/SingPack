@@ -1,5 +1,9 @@
 # Let's Sing 2025 — custom DLC song pack boilerplate
 
+![A karaoke setup: a TV showing scrolling lyrics with a score and a pitch bar, a
+PS4 and controller on the table, a microphone beside them, neon music notes and
+audio bars in the background.](docs/banner.jpg)
+
 Research project. Turns karaoke charts written in the open **UltraStar** text
 format into the private format used by **Let's Sing 2025**, so a song pack can be
 rebuilt with different songs in it.
@@ -153,6 +157,7 @@ test_letssing.py      self-check, run it after touching the converter
 build.sh              batch-convert a folder of songs
 build.bat             Windows drag-and-drop wrapper, one song
 docs/FORMATS.md       the reverse-engineered file formats
+docs/banner.jpg       README illustration
 docs/TOOLING.md       toolchain setup, including Bink under Wine
 docs/PACKAGING.md     extracting, rebuilding and installing ac.pkg
 LEGAL.md              scope, licensing, what you need to own

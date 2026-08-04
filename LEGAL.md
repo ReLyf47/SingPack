@@ -63,6 +63,12 @@ recordings and, if you built on the retail DLC, the publisher's own songs and
 charts. Sharing it is straightforward copyright infringement regardless of
 anything else on this page. Keep it on your own console.
 
+## The banner image
+
+`docs/banner.jpg` is an illustration made for this repository. It is not a
+screenshot of the game and contains none of its artwork, interface or text. The
+hardware it depicts is generic and stylised; see the affiliation note below.
+
 ## Affiliation
 
 Not affiliated with, endorsed by, or connected to Voxler, Ravenscourt, THQ
