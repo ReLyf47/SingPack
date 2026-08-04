@@ -1,78 +1,77 @@
 # Let's Sing 2025 — custom DLC song pack boilerplate
 
-Turn UltraStar karaoke songs into a **Let's Sing 2025** song pack you can install
-on a jailbroken PS4.
+Research project. Turns karaoke charts written in the open **UltraStar** text
+format into the private format used by **Let's Sing 2025**, so a song pack can be
+rebuilt with different songs in it.
 
-The retail game ships its songs as ordinary DLC. This repo rebuilds that DLC with
-your own songs in it, so you keep the game's microphone handling, scoring, duet
-modes and UI — you only swap the song library.
+The game ships its songs as ordinary DLC. Rebuilding that DLC keeps the game's
+microphone handling, scoring, duet modes and UI untouched — only the song library
+changes. Nothing patches or modifies the game itself.
 
-Everything here was reverse-engineered from the retail French song pack
-(`EP3617-CUSA46879_00-LS2025FRADLC0000`). No file format is encrypted or
-checksummed: `.vxla` note charts are plain XML, the song catalog is plain JSON.
-See [docs/FORMATS.md](docs/FORMATS.md).
+Formats were determined by reading the package filesystem the console mounts in
+the clear while the game runs. `.vxla` note charts are plain XML and the song
+catalog is plain JSON — see [docs/FORMATS.md](docs/FORMATS.md).
+
+**Read [LEGAL.md](LEGAL.md) before using this.** It sets out what the project
+contains, what it expects you to own, and why redistributing what you build is
+not on.
 
 ```
-UltraStar .txt + audio  ──letssing.py──▶  song pack folder  ──LibOrbisPkg──▶  ac.pkg  ──▶  PS4
+UltraStar .txt + your audio  ──letssing.py──▶  pack folder  ──PkgTool──▶  ac.pkg  ──▶  PS4
 ```
 
 ## Requirements
 
 | | |
 |---|---|
-| Target | Let's Sing 2025, title `CUSA46879`, installed as FPKG |
+| Target | Let's Sing 2025, title `CUSA46879` |
 | Console | PS4 with GoldHEN, FTP server enabled (port 2121) |
-| Build host | Windows (RAD Video Tools and LibOrbisPkg are Windows-only) |
+| Build host | macOS, Linux or Windows — see [docs/TOOLING.md](docs/TOOLING.md) |
 | Runtime | Python 3.9+, no third-party packages |
-| Tools | FFmpeg, RAD Video Tools, LibOrbisPkg — see [docs/WINDOWS.md](docs/WINDOWS.md) |
+| Required | FFmpeg, LibOrbisPkg `PkgTool` |
+| Optional | RAD Video Tools, for background videos — Windows binary, runs under Wine |
+
+Developed and verified on macOS. Windows is not needed for any required step.
 
 ## Start here
 
-1. Install Python, FFmpeg and LibOrbisPkg — [docs/WINDOWS.md](docs/WINDOWS.md).
-   Add RAD Video Tools if you want real background videos.
-2. Clone this repo, then `python test_letssing.py`. Seventeen checks must pass;
-   if they do, the converter works and every remaining problem is a tooling one.
+1. Install Python, FFmpeg and `PkgTool` — [docs/TOOLING.md](docs/TOOLING.md).
+2. `python3 test_letssing.py`. Eighteen checks must pass; if they do, the
+   converter works and anything still broken is a tooling problem.
 3. Clone <https://github.com/UltraStar-Deluxe/songs> for Creative Commons test
-   songs with audio included — about 580 MB.
-4. Convert one of them (Quickstart below) and confirm the seven files appear.
-5. Encode the staged video to Bink —
-   [docs/WINDOWS.md](docs/WINDOWS.md#rad-video-tools-bink-2). **Needs Windows and
-   has never been tested.**
-6. Back up the retail DLC, add your song, rebuild —
-   [docs/PACKAGING.md](docs/PACKAGING.md). Verified on macOS end to end.
-7. Install on the console and check it in game. **Not yet done by anyone.**
-
-Everything except Bink encoding and the final install has been run and verified.
-Note that steps 1–6 do **not** require Windows: LibOrbisPkg ships a macOS and
-Linux build of `PkgTool`, and it both extracts and builds packages.
+   songs with audio included — about 580 MB, nothing you cannot lawfully hold.
+4. Convert one and confirm the seven files appear (Quickstart below).
+5. Back up the retail DLC, add your songs, rebuild —
+   [docs/PACKAGING.md](docs/PACKAGING.md).
+6. Install on the console and check it in game.
 
 ## Quickstart
 
-```bat
-:: 1. create an empty pack that reuses the French DLC's content id
-python letssing.py init mypack
+```bash
+# 1. create an empty pack that reuses the French DLC's content id
+python3 letssing.py init mypack
 
-:: 2. add songs, one UltraStar .txt at a time
-python letssing.py add "songs\Queen - Bohemian Rhapsody\song.txt" --pack mypack ^
+# 2. add songs, one UltraStar .txt at a time
+python3 letssing.py add "songs/Queen - Bohemian Rhapsody/song.txt" --pack mypack \
     --gender Men --genre Rock --difficulty Hard
 
-:: 3. verify every song has all seven files and a catalog entry
-python letssing.py check mypack
+# 3. verify every song has all its files and a catalog entry
+python3 letssing.py check mypack
 
-:: 4. refresh the packaging manifest so the new songs are actually included
-python letssing.py gp4 mypack
+# 4. refresh the packaging manifest so the new songs are actually included
+python3 letssing.py gp4 mypack
 ```
 
-On Windows you can also **drag an UltraStar `.txt` onto `build.bat`** — it runs
-step 2 against the `mypack` folder with default metadata.
+For a whole folder of songs, `./build.sh <songs-dir> <pack-dir>` loops step 2 over
+every subdirectory. On Windows you can drag a single `.txt` onto `build.bat`.
 
 Then package `mypack` into an installable `ac.pkg`:
 see [docs/PACKAGING.md](docs/PACKAGING.md).
 
 ## What a song is made of
 
-`letssing.py add` produces seven files per song, named after a derived song id
-(`Dernière Danse` → `DerniereDanse`):
+`letssing.py add` writes up to seven files per song, named after an id derived
+from the title (`Dernière Danse` → `DerniereDanse`):
 
 | Path | Format | From |
 |---|---|---|
@@ -80,9 +79,9 @@ see [docs/PACKAGING.md](docs/PACKAGING.md).
 | `Songs/audio_preview/<id>_preview.ogg` | 30 s excerpt | `#MP3` |
 | `Songs/beats/<id>.json` | beat grid + spectrum config | `#BPM` |
 | `Songs/covers/<id>.png` | 512×512 RGB | `#COVER` |
-| `Songs/videos/<id>.bk2` | Bink 2, 1280×720, 25 fps | `#VIDEO` or a solid colour |
-| `Songs/vxla/<id>.vxla` | note chart, XML | note lines |
-| `Songs/vxla_feat/<id>_feat.vxla` | second voice | copy of the above |
+| `Songs/videos/<id>.bk2` | Bink 2, 1280×720, 25 fps | `#VIDEO`, or skipped |
+| `Songs/vxla/<id>.vxla` | solo note chart, XML | note lines |
+| `Songs/vxla_feat/<id>_feat.vxla` | duet-capable chart, XML | note lines |
 
 plus one entry appended to the catalog (`songs_fr.json` by default).
 
@@ -98,12 +97,22 @@ so `Eté 90 [DUET]` is listed as `Eté 90`.
 **Songs with no second voice get empty `*2` layers**, which is what the retail
 packs do — the first voice is never duplicated into them.
 
-### Size
+**Colliding ids are refused.** Two different recordings of the same title derive
+the same id; `add` stops rather than overwrite the audio, chart and cover already
+in the pack. Pass `--replace` to mean it, or `--id` to file the song elsewhere.
 
-The Bink video is about 50 MB per song and everything else is about 5 MB. With no
-`#VIDEO` the script renders a solid-colour background instead, which keeps a song
-near 5 MB — 200 songs in 1 GB rather than 11 GB. Pass `--video-color` to pick the
-colour, or `--video` to supply your own clip.
+### Background video, and the case for skipping it
+
+The Bink video is roughly 50 MB of a song's 55 MB. Everything else is about 5 MB.
+
+RAD ships no command-line encoder in its free tools — only a Windows GUI, which
+does run under Wine. That makes bulk encoding impractical: 200 songs is 200 trips
+through a dialog box. `--no-video` ships no background at all and keeps 200 songs
+near 1 GB instead of 11 GB.
+
+Whether the game tolerates a missing `.bk2` is **not yet known**. If it does not,
+`--video-color` renders a solid background instead, which still needs one Bink
+pass per song.
 
 ## Metadata
 
@@ -120,58 +129,50 @@ The catalog fields are closed enumerations. `letssing.py add` validates them:
 
 `year` and `language` come from `#YEAR` and `#LANGUAGE` when present.
 
-## Where to get songs
+## Where charts come from
 
-For testing, <https://github.com/UltraStar-Deluxe/songs> is the best starting
-point: 39 songs under Creative Commons licences, audio and cover art included, so
-you can build a working pack without touching anything you would not be allowed to
-redistribute.
+For testing, <https://github.com/UltraStar-Deluxe/songs> — 39 songs under Creative
+Commons licences, audio and cover art included, so you can build a working pack
+from material that is unambiguously yours to use.
 
-For a real library:
-
-- <https://usdb.animux.de> — the large UltraStar database (account required)
-- <https://ultrastar-es.org>
-
-These distribute note charts only. UltraStar text files contain timings, pitches
-and lyrics — never the music. You supply the audio.
+For a real library, <https://usdb.animux.de> (account required) or
+<https://ultrastar-es.org>. **These distribute note charts only** — timings,
+pitches and lyrics, never recordings. You supply the audio, from music you own.
+See [LEGAL.md](LEGAL.md).
 
 Bonus notes come from the chart, so how many a song has depends on whoever wrote
-it. The Creative Commons charts are sparse (5% of notes in the demo song) while
-retail Let's Sing charts run 37–60%. Nothing is broken if a converted song feels
-stingy with bonus points; the source chart simply marked few golden notes.
+it. Creative Commons charts are sparse — 5% of notes in the demo song — while
+retail Let's Sing charts run 37–60%. A converted song feeling stingy with bonus
+points is the source chart's doing, not a conversion fault.
 
 ## Layout
 
 ```
 letssing.py           the converter and pack manager
 test_letssing.py      self-check, run it after touching the converter
-build.bat             Windows drag-and-drop wrapper
-docs/FORMATS.md       reverse-engineered file formats
-docs/WINDOWS.md       toolchain setup
-docs/PACKAGING.md     building and installing ac.pkg
-```
-
-Run the self-check with:
-
-```bat
-python test_letssing.py
+build.sh              batch-convert a folder of songs
+build.bat             Windows drag-and-drop wrapper, one song
+docs/FORMATS.md       the reverse-engineered file formats
+docs/TOOLING.md       toolchain setup, including Bink under Wine
+docs/PACKAGING.md     extracting, rebuilding and installing ac.pkg
+LEGAL.md              scope, licensing, what you need to own
 ```
 
 ## Status
 
 | | |
 |---|---|
-| Converter and formats | verified, 17 self-checks |
+| Converter and formats | verified, 18 self-checks |
+| Bulk conversion | 191 charts converted in one run, 0 failures |
 | PKG extract → edit → rebuild → re-extract | verified on macOS, contents byte-identical |
-| Bink video encoding | **untested**, Windows only |
+| Bink video encoding | GUI runs under Wine; **encoding itself untested** |
 | Installing and playing on a console | **untested** |
 
-The round trip was verified by extracting a retail pack, adding a Creative
-Commons song, rebuilding, extracting the result and comparing: 26 songs in the
-catalog, `.vxla` and `.ogg` identical byte for byte, `pkg_validate` clean.
+The round trip was verified by extracting a retail pack, adding songs, rebuilding,
+extracting the result and comparing: catalog and file counts agreed, `.vxla` and
+`.ogg` identical byte for byte, `pkg_validate` clean. The largest pack built this
+way held 216 songs at 2.4 GB.
 
-## Legal
-
-For adding your own music to a game you own, on a console you own. Do not
-redistribute packs containing copyrighted recordings, and do not redistribute
-the retail songs extracted from official DLC.
+Two failure modes found the hard way and now guarded against: `ffmpeg` consuming
+the caller's stdin, which silently dropped every other song in a batch; and
+title-derived id collisions silently overwriting songs already in the pack.

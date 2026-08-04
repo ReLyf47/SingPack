@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """Build Let's Sing 2025 DLC song packs from UltraStar songs.
 
-    python letssing.py init  <pack_dir> [--name songs_custom]
-    python letssing.py add   <song.txt> --pack <pack_dir> [options]
-    python letssing.py check <pack_dir>
+    python3 letssing.py init  <pack_dir> [--name songs_custom]
+    python3 letssing.py add   <song.txt> --pack <pack_dir> [options]
+    python3 letssing.py check <pack_dir>
+    python3 letssing.py gp4   <pack_dir>
 
 Standard library only. External programs used:
   * ffmpeg  -- audio, cover and video staging (must be on PATH)
-  * a Bink 2 encoder -- final video step, see docs/FORMATS.md
+  * a Bink 2 encoder -- optional background video, see docs/TOOLING.md
 
 The pack directory this produces is the payload of a Let's Sing 2025
 additional-content PKG. See docs/PACKAGING.md for turning it into an
-installable ac.pkg.
+installable ac.pkg, and LEGAL.md for what this project is and is not.
+
+Research tool. Requires a lawfully obtained copy of the game and of any music
+you convert; the packs it builds are not for redistribution.
 """
 
 from __future__ import annotations
@@ -325,7 +329,7 @@ def run(cmd: list[str]) -> None:
 def require_ffmpeg() -> str:
     exe = shutil.which("ffmpeg")
     if not exe:
-        raise BuildError("ffmpeg not found on PATH -- see docs/WINDOWS.md")
+        raise BuildError("ffmpeg not found on PATH -- see docs/TOOLING.md")
     return exe
 
 
@@ -581,7 +585,7 @@ def cmd_add(args) -> int:
         staged.unlink()
     else:
         print(f"    no Bink encoder found; staged {staged}")
-        print(f"    encode it to {bk2} with RAD Video Tools, see docs/WINDOWS.md")
+        print(f"    encode it to {bk2} with RAD Video Tools under Wine, see docs/TOOLING.md")
 
     return finish(pack, song_id, tags, title, args)
 

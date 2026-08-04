@@ -1,12 +1,16 @@
 # Building and installing `ac.pkg`
 
 Verified end to end on macOS against a retail Let's Sing 2025 French song pack:
-extracted, a song added, rebuilt, re-extracted, contents compared byte for byte.
-Only step 6 — installing on the console — has not been run.
+extracted, songs added, rebuilt, re-extracted, contents compared byte for byte.
+The largest pack built this way held 216 songs at 2.4 GB. Steps 6 and 7 —
+installing and playing — have not been run.
 
 **This does not need Windows.** LibOrbisPkg ships `PkgTool.Core` for macOS and
-Linux, and it both extracts and builds. Windows is only needed for Bink video
-encoding.
+Linux and it both extracts and builds. Only optional Bink video encoding needs a
+Windows binary, and that runs under Wine — see [TOOLING.md](TOOLING.md).
+
+Read [LEGAL.md](../LEGAL.md) first. In short: own the game, own the music, keep
+the result to yourself.
 
 ## Why rebuild the French pack instead of making a new one
 
@@ -59,14 +63,29 @@ Point the converter at the extracted folder so new songs land beside the retail
 ones and get appended to the existing catalog:
 
 ```bash
-python letssing.py add "Queen - Bohemian Rhapsody/song.txt" --pack extracted \
+python3 letssing.py add "Queen - Bohemian Rhapsody/song.txt" --pack extracted \
     --gender Men --genre Rock --difficulty Hard
-python letssing.py check extracted
 ```
 
-`check` must report zero problems. It fails on a missing `.bk2`, so finish the
-Bink encoding ([WINDOWS.md](WINDOWS.md#rad-video-tools-bink-2)) and delete
-`extracted/_stage/` before continuing.
+For a whole library, `./build.sh <songs-dir> extracted` loops over every
+subdirectory, preferring `[MULTI]` charts and passing `--no-video`.
+
+> **Ids are derived from the title, and they collide.** Kyo's "Dernière danse"
+> produces the same id as the retail pack's own entry. `add` refuses rather than
+> overwrite, naming what is already there; pass `--replace` if you mean it, or
+> `--id` to file the new song under another name. Two such collisions turned up
+> in a 191-song batch.
+
+Then check the pack:
+
+```bash
+python3 letssing.py check extracted
+```
+
+`check` reports a missing `.bk2` as a problem. If you are shipping without
+background video that is expected — read the list, confirm nothing else is wrong,
+and carry on. It also flags a leftover `_stage/` folder, which must be deleted
+before packaging: it holds Bink input, not pack content.
 
 ## 4. Refresh the project file
 
@@ -74,12 +93,12 @@ Bink encoding ([WINDOWS.md](WINDOWS.md#rad-video-tools-bink-2)) and delete
 step 3 is silently left out of the PKG unless the list is rewritten:
 
 ```bash
-python letssing.py gp4 extracted
+python3 letssing.py gp4 extracted
 ```
 
 This preserves the existing `content_id`, passcode and timestamps, and skips
 `_stage/` and the project file itself. It prints the file count — check it grew
-by seven per song you added.
+by six per song added without video, seven with.
 
 ## 5. Rebuild
 
@@ -107,11 +126,25 @@ song folders sit one level below where you might expect.
 
 ## 6. Install — not yet verified
 
-Copy the new PKG to a USB drive or to `/user/data/pkg/` over FTP, then use the
-GoldHEN package installer from the home screen.
+Copy the PKG to a USB drive, or push it to `/user/data/pkg/` over FTP, which is
+where the GoldHEN package installer looks:
 
-If the console refuses to install over the existing add-on, delete the DLC first
-from *Settings → Storage → Applications → Let's Sing 2025 → Add-ons*.
+```bash
+curl -T rebuilt/EP3617-CUSA46879_00-LS2025FRADLC0000.pkg \
+  "ftp://192.168.1.94:2121/user/data/pkg/mypack.pkg"
+```
+
+Expect roughly 700 KB/s, so around an hour for a 2.4 GB pack. Verify the size on
+the console afterwards — FTP transfers here have been seen to truncate while
+still reporting success.
+
+Make sure the console has room for the package **and** its installation at the
+same time: the existing add-on is not freed until the new one lands. Budget twice
+the pack size, and delete the PKG from `/user/data/pkg/` once installed.
+
+Then run the GoldHEN package installer from the home screen. If the console
+refuses to install over the existing add-on, delete the DLC first from
+*Settings → Storage → Applications → Let's Sing 2025 → Add-ons*.
 
 ## 7. Verify in game
 
@@ -127,6 +160,13 @@ different:
 | Lyrics in time but pitch bar wrong | pitch mapping, see [FORMATS.md](FORMATS.md) |
 | Words run together | syllable spacing, see [FORMATS.md](FORMATS.md#syllable-spacing) |
 | Black background | `.bk2` missing or not Bink 2 |
+| Half your songs absent | `gp4` was not re-run after adding them |
+| A song replaced by another | id collision — check the catalog for duplicates |
+
+**Whether a song works at all without a `.bk2` is the open question.** Every
+retail song has one: 15 of 15 in the base game, 25 of 25 in the French DLC. That
+is not proof one is required, but there is no counter-example either. A pack
+mixing songs with and without video answers it in a single install.
 
 To inspect what the game actually mounted, leave it on the song select screen and
 browse
