@@ -28,23 +28,23 @@ UltraStar .txt + audio  ──letssing.py──▶  song pack folder  ──LibO
 
 ## Start here
 
-In order, on the Windows machine:
-
-1. Install Python, FFmpeg, RAD Video Tools and LibOrbisPkg —
-   [docs/WINDOWS.md](docs/WINDOWS.md).
-2. Clone this repo, then `python test_letssing.py`. Ten checks must pass; if they
-   do, the converter works and every remaining problem is a tooling problem.
+1. Install Python, FFmpeg and LibOrbisPkg — [docs/WINDOWS.md](docs/WINDOWS.md).
+   Add RAD Video Tools if you want real background videos.
+2. Clone this repo, then `python test_letssing.py`. Seventeen checks must pass;
+   if they do, the converter works and every remaining problem is a tooling one.
 3. Clone <https://github.com/UltraStar-Deluxe/songs> for Creative Commons test
    songs with audio included — about 580 MB.
 4. Convert one of them (Quickstart below) and confirm the seven files appear.
-5. Encode the staged video to Bink and check the header —
-   [docs/WINDOWS.md](docs/WINDOWS.md#rad-video-tools-bink-2). **This is the first
-   step that has never been tested.**
-6. Back up the retail DLC, rebuild it with your song, install, verify —
-   [docs/PACKAGING.md](docs/PACKAGING.md). **Nor has this one.**
+5. Encode the staged video to Bink —
+   [docs/WINDOWS.md](docs/WINDOWS.md#rad-video-tools-bink-2). **Needs Windows and
+   has never been tested.**
+6. Back up the retail DLC, add your song, rebuild —
+   [docs/PACKAGING.md](docs/PACKAGING.md). Verified on macOS end to end.
+7. Install on the console and check it in game. **Not yet done by anyone.**
 
-Steps 1–4 are known to work. Steps 5–6 are written from the format research in
-[docs/FORMATS.md](docs/FORMATS.md) and need a first run on hardware.
+Everything except Bink encoding and the final install has been run and verified.
+Note that steps 1–6 do **not** require Windows: LibOrbisPkg ships a macOS and
+Linux build of `PkgTool`, and it both extracts and builds packages.
 
 ## Quickstart
 
@@ -58,6 +58,9 @@ python letssing.py add "songs\Queen - Bohemian Rhapsody\song.txt" --pack mypack 
 
 :: 3. verify every song has all seven files and a catalog entry
 python letssing.py check mypack
+
+:: 4. refresh the packaging manifest so the new songs are actually included
+python letssing.py gp4 mypack
 ```
 
 On Windows you can also **drag an UltraStar `.txt` onto `build.bat`** — it runs
@@ -156,10 +159,16 @@ python test_letssing.py
 
 ## Status
 
-The converter and the format documentation are complete and tested. The
-packaging step is documented but has not yet been round-tripped on hardware —
-treat [docs/PACKAGING.md](docs/PACKAGING.md) as a procedure to verify, not as a
-proven recipe.
+| | |
+|---|---|
+| Converter and formats | verified, 17 self-checks |
+| PKG extract → edit → rebuild → re-extract | verified on macOS, contents byte-identical |
+| Bink video encoding | **untested**, Windows only |
+| Installing and playing on a console | **untested** |
+
+The round trip was verified by extracting a retail pack, adding a Creative
+Commons song, rebuilding, extracting the result and comparing: 26 songs in the
+catalog, `.vxla` and `.ogg` identical byte for byte, `pkg_validate` clean.
 
 ## Legal
 

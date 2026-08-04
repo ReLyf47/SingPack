@@ -1,8 +1,12 @@
 # Building and installing `ac.pkg`
 
-> **Unverified.** This procedure follows from what the console layout and the PKG
-> format imply, but it has not yet been round-tripped on hardware. Keep a copy of
-> the original `ac.pkg` before you start, and expect to adjust step 4.
+Verified end to end on macOS against a retail Let's Sing 2025 French song pack:
+extracted, a song added, rebuilt, re-extracted, contents compared byte for byte.
+Only step 6 — installing on the console — has not been run.
+
+**This does not need Windows.** LibOrbisPkg ships `PkgTool.Core` for macOS and
+Linux, and it both extracts and builds. Windows is only needed for Bink video
+encoding.
 
 ## Why rebuild the French pack instead of making a new one
 
@@ -11,75 +15,105 @@ add-on or matches a fixed list of labels is unknown (see
 [FORMATS.md](FORMATS.md#open-question)). Reusing the label the game already
 mounts — `LS2025FRADLC0000` — makes the question irrelevant.
 
-The cost is that your pack *replaces* the French songs unless you keep them: the
-procedure below extracts the retail pack first, so you can append to it rather
-than start empty.
+The cost is that your pack *replaces* the French songs unless you keep them. The
+procedure below extracts the retail pack first, so you append to it.
 
 ## 1. Back up the retail pack
 
-With the console on and GoldHEN's FTP server running, `curl` (built into Windows
-10 and 11) pulls it straight down — replace the address with your console's:
+With the console on and GoldHEN's FTP server running:
 
-```bat
-curl -o ac-original.pkg "ftp://192.168.1.94:2121/user/addcont/CUSA46879/LS2025FRADLC0000/ac.pkg"
+```bash
+curl -C - --retry 3 -o ac-original.pkg \
+  "ftp://192.168.1.94:2121/user/addcont/CUSA46879/LS2025FRADLC0000/ac.pkg"
 ```
 
-About 1.3 GB, so give it a few minutes. **Keep this file** — reinstalling it is how
-you undo everything.
+> **Check the size.** A dropped FTP connection makes `curl` exit 0 on a truncated
+> file — this happened during development, stopping at 654 MB of 1318 MB while
+> reporting success. Compare against the size the console reports, and re-run the
+> command above to resume if it is short. `-C -` continues rather than restarting.
+
+Keep this file. Reinstalling it is how you undo everything.
 
 ## 2. Extract it
 
-With LibOrbisPkg's `PkgTool`:
+`pkg_makegp4` unpacks the contents **and** writes the `Project.gp4` needed to
+build it again:
 
-```bat
-PkgTool.exe extractpkg ac.pkg extracted\
+```bash
+./PkgTool.Core pkg_makegp4 --passcode 00000000000000000000000000000000 \
+  ac-original.pkg extracted
 ```
 
-Fake packages use a passcode of 32 zero characters; `PkgEditor` will ask for it if
-the CLI does not pick it up:
+The passcode is 32 zero characters. You can confirm it afterwards: the generated
+`Project.gp4` records the one it used.
 
-```
-00000000000000000000000000000000
-```
+You get `name.txt`, `songs_fr.json`, `param.sfx`, `sce_sys/`, `Songs/` with its
+seven subfolders, and `Project.gp4`.
 
-You should end up with `name.txt`, `songs_fr.json`, `param.sfx`, `sce_sys\` and
-`Songs\` with its seven subfolders.
+Sanity-check the package first if you like — `pkg_validate ac-original.pkg`
+prints one `[OK]` per hash and signature.
 
 ## 3. Add your songs
 
 Point the converter at the extracted folder so new songs land beside the retail
 ones and get appended to the existing catalog:
 
-```bat
-python letssing.py add "Queen - Bohemian Rhapsody\song.txt" --pack extracted ^
+```bash
+python letssing.py add "Queen - Bohemian Rhapsody/song.txt" --pack extracted \
     --gender Men --genre Rock --difficulty Hard
 python letssing.py check extracted
 ```
 
-`check` must report zero problems before you package anything.
+`check` must report zero problems. It fails on a missing `.bk2`, so finish the
+Bink encoding ([WINDOWS.md](WINDOWS.md#rad-video-tools-bink-2)) and delete
+`extracted/_stage/` before continuing.
 
-## 4. Rebuild the package
+## 4. Refresh the project file
 
-Open `PkgEditor`, create a GP4 project of type **ac** (additional content) and:
+`pkg_build` packages **exactly** the files `Project.gp4` lists. A song added in
+step 3 is silently left out of the PKG unless the list is rewritten:
 
-- set `CONTENT_ID` to `EP3617-CUSA46879_00-LS2025FRADLC0000` — it must match
-  `param.sfx` and the folder you are replacing;
-- set the passcode to the 32 zeros above;
-- add the whole `extracted\` tree as the package contents;
-- build.
+```bash
+python letssing.py gp4 extracted
+```
 
-The result is a fake-signed `ac.pkg` that GoldHEN will install.
+This preserves the existing `content_id`, passcode and timestamps, and skips
+`_stage/` and the project file itself. It prints the file count — check it grew
+by seven per song you added.
 
-## 5. Install
+## 5. Rebuild
+
+```bash
+./PkgTool.Core pkg_build extracted/Project.gp4 rebuilt
+./PkgTool.Core pkg_validate rebuilt/*.pkg
+```
+
+Output is `rebuilt/EP3617-CUSA46879_00-LS2025FRADLC0000.pkg`. Validation should
+print 25 `[OK]` lines and nothing else.
+
+The rebuilt file will not be the same size as the original even with no changes —
+PFS block layout differs. That is expected.
+
+To convince yourself the songs really made it in, extract the result and look:
+
+```bash
+./PkgTool.Core pkg_extract --passcode 00000000000000000000000000000000 \
+  rebuilt/*.pkg verify
+ls verify/uroot/Songs/vxla/
+```
+
+Note the `uroot/` prefix — `pkg_extract` unpacks the outer filesystem, so the
+song folders sit one level below where you might expect.
+
+## 6. Install — not yet verified
 
 Copy the new PKG to a USB drive or to `/user/data/pkg/` over FTP, then use the
-GoldHEN package installer from the home screen. Install order matters in general
-(base game → update → DLC) but here only the DLC changes.
+GoldHEN package installer from the home screen.
 
 If the console refuses to install over the existing add-on, delete the DLC first
 from *Settings → Storage → Applications → Let's Sing 2025 → Add-ons*.
 
-## 6. Verify
+## 7. Verify in game
 
 Launch the game and open song select. Your songs should appear alongside the
 retail French ones. Check in this order, since each failure points somewhere
@@ -91,6 +125,7 @@ different:
 | Song listed but will not start | a missing file — run `letssing.py check` |
 | Lyrics drift from the music | `#GAP` in the UltraStar file |
 | Lyrics in time but pitch bar wrong | pitch mapping, see [FORMATS.md](FORMATS.md) |
+| Words run together | syllable spacing, see [FORMATS.md](FORMATS.md#syllable-spacing) |
 | Black background | `.bk2` missing or not Bink 2 |
 
 To inspect what the game actually mounted, leave it on the song select screen and

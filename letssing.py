@@ -583,6 +583,82 @@ def cmd_add(args) -> int:
     return 0
 
 
+GP4_TEMPLATE = """\
+<?xml version="1.0"?>
+<psproject xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" \
+xmlns:xsd="http://www.w3.org/2001/XMLSchema" fmt="gp4" version="1000">
+  <volume>
+    <volume_type>pkg_ps4_ac_data</volume_type>
+    <volume_ts>{ts}</volume_ts>
+    <package content_id="{content_id}" passcode="{passcode}" \
+entitlement_key="{passcode}" c_date="{date}" />
+  </volume>
+  <files img_no="0">
+{files}
+  </files>
+  <rootdir>
+    <dir targ_name="sce_sys" />
+    <dir targ_name="Songs">
+{dirs}
+    </dir>
+  </rootdir>
+</psproject>
+"""
+
+
+def cmd_gp4(args) -> int:
+    """Rewrite Project.gp4 from what is actually on disk.
+
+    pkg_build packages exactly the files the project lists, so a song added
+    after the project was generated is silently left out of the PKG unless the
+    list is refreshed.
+    """
+    pack = Path(args.pack_dir)
+    project = pack / "Project.gp4"
+
+    content_id, passcode, ts, date = args.content_id, args.passcode, None, None
+    if project.exists():
+        text = project.read_text(encoding="utf-8")
+        for pattern, name in ((r'content_id="([^"]+)"', "content_id"),
+                              (r'passcode="([^"]+)"', "passcode"),
+                              (r"<volume_ts>([^<]+)</volume_ts>", "ts"),
+                              (r'c_date="([^"]+)"', "date")):
+            found = re.search(pattern, text)
+            if found:
+                value = found.group(1)
+                if name == "content_id" and not args.content_id_given:
+                    content_id = value
+                elif name == "passcode" and not args.passcode_given:
+                    passcode = value
+                elif name == "ts":
+                    ts = value
+                elif name == "date":
+                    date = value
+
+    if ts is None:
+        # No timestamp source and Date.now() is not something a build should
+        # bake in silently; the console does not check it.
+        ts, date = "2020-01-01 00:00:00", "2020-01-01"
+
+    skip = {"Project.gp4"}
+    entries = []
+    for path in sorted(pack.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(pack).as_posix()
+        if rel in skip or rel.startswith("_stage/") or path.name == ".DS_Store":
+            continue
+        entries.append(f'    <file targ_path="{rel}" orig_path="{rel}" />')
+
+    dirs = "\n".join(f'      <dir targ_name="{sub}" />' for sub in SUBDIRS)
+    project.write_text(
+        GP4_TEMPLATE.format(ts=ts, date=date, content_id=content_id,
+                            passcode=passcode, files="\n".join(entries), dirs=dirs),
+        encoding="utf-8")
+    print(f"{project}: {len(entries)} file(s), content_id {content_id}")
+    return 0
+
+
 def cmd_check(args) -> int:
     pack = Path(args.pack_dir)
     catalog = load_catalog(pack)
@@ -667,11 +743,21 @@ def main(argv=None) -> int:
                    help="do not turn UltraStar golden notes into #h bonus notes")
     p.set_defaults(func=cmd_add)
 
+    p = sub.add_parser("gp4", help="refresh Project.gp4 from the files on disk")
+    p.add_argument("pack_dir")
+    p.add_argument("--content-id", default="EP3617-CUSA46879_00-LS2025FRADLC0000",
+                   help="only used when Project.gp4 does not already exist")
+    p.add_argument("--passcode", default="0" * 32)
+    p.set_defaults(func=cmd_gp4)
+
     p = sub.add_parser("check", help="verify a pack is complete and consistent")
     p.add_argument("pack_dir")
     p.set_defaults(func=cmd_check)
 
     args = parser.parse_args(argv)
+    raw = argv if argv is not None else sys.argv[1:]
+    args.content_id_given = "--content-id" in raw
+    args.passcode_given = "--passcode" in raw
     try:
         return args.func(args)
     except BuildError as exc:

@@ -261,6 +261,48 @@ def test_beats():
     assert len(beats["beats"]) == 20
 
 
+def test_gp4_lists_the_files_on_disk():
+    """pkg_build packages exactly what the project lists, nothing more."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pack = Path(tmp)
+        (pack / "Songs" / "vxla").mkdir(parents=True)
+        (pack / "_stage").mkdir()
+        (pack / "name.txt").write_text("songs_fr", encoding="utf-8")
+        (pack / "Songs" / "vxla" / "Song.vxla").write_text("x", encoding="utf-8")
+        (pack / "_stage" / "Song.avi").write_text("x", encoding="utf-8")
+        (pack / "Project.gp4").write_text("stale", encoding="utf-8")
+
+        letssing.main(["gp4", str(pack)])
+        gp4 = (pack / "Project.gp4").read_text(encoding="utf-8")
+
+    assert '<file targ_path="name.txt" orig_path="name.txt" />' in gp4
+    assert 'targ_path="Songs/vxla/Song.vxla"' in gp4
+    # staging output and the project itself must never be packaged
+    assert "_stage" not in gp4
+    assert 'targ_path="Project.gp4"' not in gp4
+    assert 'content_id="EP3617-CUSA46879_00-LS2025FRADLC0000"' in gp4
+    assert 'passcode="00000000000000000000000000000000"' in gp4
+
+
+def test_gp4_keeps_the_existing_content_id():
+    """Rebuilding someone else's pack must not silently retarget it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pack = Path(tmp)
+        (pack / "name.txt").write_text("songs_de", encoding="utf-8")
+        (pack / "Project.gp4").write_text(
+            '<psproject><volume><package content_id="EP1234-CUSA00001_00-OTHERDLC000000'
+            '" passcode="11111111111111111111111111111111" c_date="2021-02-03" />'
+            "<volume_ts>2021-02-03 10:00:00</volume_ts></volume></psproject>",
+            encoding="utf-8")
+
+        letssing.main(["gp4", str(pack)])
+        gp4 = (pack / "Project.gp4").read_text(encoding="utf-8")
+
+    assert 'content_id="EP1234-CUSA00001_00-OTHERDLC000000"' in gp4
+    assert 'passcode="11111111111111111111111111111111"' in gp4
+    assert "<volume_ts>2021-02-03 10:00:00</volume_ts>" in gp4
+
+
 def test_rejects_garbage():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "empty.txt"
