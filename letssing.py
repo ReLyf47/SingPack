@@ -402,27 +402,66 @@ def encode_cover(ffmpeg: str, src: Path, dst: Path) -> None:
     run([ffmpeg, "-y", "-i", str(src), "-vf", scale, "-pix_fmt", "rgb24", str(dst)])
 
 
-def stage_video(ffmpeg: str, src: Path | None, dst: Path,
-                duration: float, color: str) -> None:
-    """Produce a Bink-ready 1280x720 25fps MJPEG AVI.
+def stage_frames(ffmpeg: str, src: Path | None, stage: Path,
+                 duration: float, color: str) -> tuple[str, int]:
+    """Prepare Bink's input and return (input spec, frame count).
 
-    With no source video we render a solid colour, which keeps a song at a
-    few MB instead of ~50MB. Backgrounds are the entire size of a song pack.
+    Bink reads image sequences, which is what makes this work under Wine: its
+    own AVI and QuickTime readers go through Wine's media backend and fail
+    there. Two shapes, both documented in the compressor's own help text:
+
+    * a numbered sequence, `f????.png*1-N`, for a real source video;
+    * a .LST list file, one filename per line, for a solid background -- the
+      same single PNG repeated, so a four-minute background costs one image on
+      disk instead of six thousand.
     """
-    common = ["-c:v", "mjpeg", "-q:v", "3", "-an", str(dst)]
+    stage.mkdir(parents=True, exist_ok=True)
+    frames = max(1, round(duration * VIDEO_FPS))
+
     if src is None:
+        still = stage / "bg.png"
         run([ffmpeg, "-y", "-f", "lavfi",
-             "-i", f"color=c={color}:s={VIDEO_W}x{VIDEO_H}:r={VIDEO_FPS}",
-             "-t", f"{duration:.3f}"] + common)
-        return
+             "-i", f"color=c={color}:s={VIDEO_W}x{VIDEO_H}",
+             "-frames:v", "1", str(still)])
+        listing = stage / "frames.lst"
+        listing.write_text((windows_path(still) + "\n") * frames, encoding="utf-8")
+        return windows_path(listing), frames
+
     scale = (f"scale={VIDEO_W}:{VIDEO_H}:force_original_aspect_ratio=decrease,"
              f"pad={VIDEO_W}:{VIDEO_H}:(ow-iw)/2:(oh-ih)/2,fps={VIDEO_FPS}")
-    run([ffmpeg, "-y", "-i", str(src), "-vf", scale,
-         "-t", f"{duration:.3f}"] + common)
+    run([ffmpeg, "-y", "-i", str(src), "-vf", scale, "-t", f"{duration:.3f}",
+         "-an", str(stage / "f%05d.png")])
+    made = len(list(stage.glob("f*.png")))
+    if not made:
+        raise BuildError(f"ffmpeg produced no frames from {src}")
+    return f"{windows_path(stage / 'f?????.png')}*1-{made}", made
 
 
-def encode_bink(bink_exe: str, src: Path, dst: Path) -> None:
-    run([bink_exe, str(src), str(dst), "/O0.0"])
+def windows_path(path: Path | str) -> str:
+    """Path as the Windows-side program will see it."""
+    if os.name == "nt":
+        return str(path)
+    out = subprocess.run(["winepath", "-w", str(path)], stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    return out.stdout.decode().strip() or str(path)
+
+
+def encode_bink(bink_exe: str, spec: str, dst: Path, bitrate: int) -> None:
+    """Compress to Bink 2 at the frame rate the game's own videos use.
+
+    `radvideo64.exe` dispatches on its first argument; `Bink2c` is the
+    compressor. /V200 selects Bink 2, /F forces the output frame rate, /D caps
+    the data rate in bytes per second, and /O overwrites without prompting --
+    a prompt would hang a batch forever.
+
+    For reference, the retail videos run at 298 KB/s, 47 MB for a song.
+    """
+    cmd = [] if os.name == "nt" or not bink_exe.lower().endswith(".exe") else ["wine"]
+    cmd += [bink_exe, "Bink2c", spec, windows_path(dst),
+            f"/F{VIDEO_FPS}", "/V200", f"/D{bitrate}", "/O"]
+    run(cmd)
+    if not dst.exists() or dst.read_bytes()[:3] != b"KB2":
+        raise BuildError(f"Bink wrote no usable file at {dst}")
 
 
 # ------------------------------------------------------------------- pack
@@ -631,19 +670,24 @@ def cmd_add(args) -> int:
         print("  video: skipped")
         return finish(pack, song_id, tags, title, args)
 
-    print("  video")
-    stage_dir = pack / "_stage"
-    stage_dir.mkdir(exist_ok=True)
-    staged = stage_dir / f"{song_id}.avi"
-    stage_video(ffmpeg, video_src, staged, duration, args.video_color)
+    bink_exe = args.bink_exe or shutil.which("radvideo64.exe")
+    if not bink_exe:
+        print("  video: skipped, no --bink-exe given")
+        return finish(pack, song_id, tags, title, args)
+
+    print("  video" + ("" if video_src else f"  (solid {args.video_color})"))
+    # A still background needs no bandwidth; capping it keeps a song near 1 MB.
+    bitrate = args.video_bitrate if video_src else min(args.video_bitrate, 20000)
+    stage_dir = pack / "_stage" / song_id
     bk2 = songs / "videos" / f"{song_id}.bk2"
-    bink_exe = args.bink_exe or shutil.which("binkc") or shutil.which("binkc.exe")
-    if bink_exe:
-        encode_bink(bink_exe, staged, bk2)
-        staged.unlink()
-    else:
-        print(f"    no Bink encoder found; staged {staged}")
-        print(f"    encode it to {bk2} with RAD Video Tools under Wine, see docs/TOOLING.md")
+    try:
+        spec, frames = stage_frames(ffmpeg, video_src, stage_dir, duration,
+                                    args.video_color)
+        print(f"    {frames} frames -> Bink 2 at {bitrate // 1000} KB/s")
+        encode_bink(bink_exe, spec, bk2, bitrate)
+        print(f"    {bk2.stat().st_size / 1e6:.1f} MB")
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
     return finish(pack, song_id, tags, title, args)
 
@@ -818,7 +862,12 @@ def main(argv=None) -> int:
                    help="preview start in seconds (default: first sung note)")
     p.add_argument("--video-color", default="0x1A1A2E",
                    help="background colour when there is no video (default: 0x1A1A2E)")
-    p.add_argument("--bink-exe", help="path to the Bink 2 encoder")
+    p.add_argument("--video-bitrate", type=int, default=100000,
+                   help="Bink data rate in bytes per second; retail videos run at "
+                        "300000 (47 MB a song), the default 100000 gives ~20 MB")
+    p.add_argument("--bink-exe",
+                   help="path to RAD Video Tools' radvideo64.exe; run through "
+                        "wine automatically when not on Windows")
     p.add_argument("--no-video", action="store_true",
                    help="ship no background video at all; keeps a song near 5 MB "
                         "instead of 55 MB, but the game may require one")
