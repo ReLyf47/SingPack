@@ -69,9 +69,10 @@ chmod +x pkgtool/PkgTool.Core
 
 ## RAD Video Tools — optional, for background videos
 
-Only needed if you want real video behind the lyrics. Songs work out at roughly
-5 MB without one and 55 MB with, so skipping it is a defensible default (see
-`--no-video` in the README).
+Only needed if you want real video behind the lyrics. A song without one plays
+normally on a black background — confirmed on hardware — and weighs roughly 5 MB
+against 55 MB with video, so skipping it is the sensible default for a library.
+See `--no-video` in [USAGE.md](USAGE.md#background-video).
 
 RAD publishes players for every platform but **no encoder**. The encoder lives
 inside the Windows RAD Video Tools GUI:

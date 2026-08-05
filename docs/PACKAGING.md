@@ -1,9 +1,9 @@
 # Building and installing `ac.pkg`
 
 Verified end to end on macOS against a retail Let's Sing 2025 French song pack:
-extracted, songs added, rebuilt, re-extracted, contents compared byte for byte.
-The largest pack built this way held 216 songs at 2.4 GB. Steps 6 and 7 —
-installing and playing — have not been run.
+extracted, songs added, rebuilt, re-extracted, contents compared byte for byte,
+then installed and played. The largest pack built this way held 216 songs at
+2.4 GB.
 
 **This does not need Windows.** LibOrbisPkg ships `PkgTool.Core` for macOS and
 Linux and it both extracts and builds. Only optional Bink video encoding needs a
@@ -124,7 +124,7 @@ ls verify/uroot/Songs/vxla/
 Note the `uroot/` prefix — `pkg_extract` unpacks the outer filesystem, so the
 song folders sit one level below where you might expect.
 
-## 6. Install — not yet verified
+## 6. Install
 
 Copy the PKG to a USB drive, or push it to `/user/data/pkg/` over FTP, which is
 where the GoldHEN package installer looks:
@@ -163,10 +163,9 @@ different:
 | Half your songs absent | `gp4` was not re-run after adding them |
 | A song replaced by another | id collision — check the catalog for duplicates |
 
-**Whether a song works at all without a `.bk2` is the open question.** Every
-retail song has one: 15 of 15 in the base game, 25 of 25 in the French DLC. That
-is not proof one is required, but there is no counter-example either. A pack
-mixing songs with and without video answers it in a single install.
+**A song with no `.bk2` plays fine**, on a black background. Confirmed on
+hardware, despite every retail song having one — 15 of 15 in the base game, 25 of
+25 in the French DLC. Lyrics, pitch bar and scoring are unaffected.
 
 To inspect what the game actually mounted, leave it on the song select screen and
 browse
