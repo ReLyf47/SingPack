@@ -77,7 +77,7 @@ hold.
 | PKG extract → edit → rebuild → re-extract | contents byte-identical |
 | Installed and played on a console | **yes** — song list, previews, audio, lyrics, scoring |
 | Songs shipped without a background video | **yes** — they play, on a black background |
-| Bink video encoding | GUI runs under Wine; encoding itself untested |
+| Bink video encoding | CLI compressor found; blocked by Wine's media backend |
 | What the `segments` "feat" tag does | unresolved, see [FORMATS.md](docs/FORMATS.md) |
 
 Three bugs found the hard way, each now guarded by a test: `ffmpeg` eating the

@@ -99,16 +99,40 @@ Verified working under Wine 9.0 on Apple Silicon. Pass a file with
 In the GUI: select the staged AVI, click **Bink it!**, choose **Bink 2** as the
 output format, and save to `<pack>/Songs/videos/<id>.bk2`.
 
-### It cannot be scripted
+### There is a command-line compressor after all
 
-The free tools ship the GUI only. The command-line compressor (`binkc`) comes
-with the licensed Bink SDK, which requires contacting RAD. `letssing.py add`
-takes a `--bink-exe` path and will call it if you have one, but with the public
-download there is nothing to point it at.
+`radvideo64.exe` is not only a GUI. It dispatches on its first argument:
 
-**In practice this means bulk conversion has no background videos.** Encoding 200
-songs by hand through a GUI is not a plan. Use `--no-video` and decide later
-whether individual songs deserve one.
+```
+RADVideo64.exe Bink2c    - run Bink 2 compressor
+RADVideo64.exe RADBatch  - run RAD batch editor
+```
+
+and `Bink2c` carries a full switch list — `/O` to overwrite, `/(#` and `/)#` to
+scale, `/U#` to cap CPU count, `/@filename` for per-frame hint files:
+
+```bash
+wine radvideo64.exe Bink2c "$(winepath -w in.avi)" "$(winepath -w out.bk2)" /O
+```
+
+So bulk encoding is not blocked by licensing, contrary to what the free-tools
+download page suggests.
+
+**It is blocked by Wine, for now.** Under Wine 9.0 on Apple Silicon the
+compressor starts, fails to decode the AVI through Wine's GStreamer media
+backend, and exits without writing a file:
+
+```
+GStreamer-Video-CRITICAL: gst_video_info_from_caps: assertion 'gst_caps_is_fixed (caps)' failed
+```
+
+Two avenues, neither tried yet. Bink's input is documented as an "Input Graphics
+File" and it has historically accepted **numbered image sequences**, which would
+bypass Windows video codecs entirely — `ffmpeg` can emit one. Failing that, the
+same command should work unchanged on a real Windows machine.
+
+Until one of those is confirmed, use `--no-video`: a song with no `.bk2` plays
+normally on a black background.
 
 ### Checking the result
 
