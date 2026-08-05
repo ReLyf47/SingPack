@@ -52,6 +52,10 @@ PLAYER_RE = re.compile(r"^P\s*(\d+)\s*$")
 
 # UltraStar pitch 0 is middle C, which is MIDI note 60.
 MIDI_OFFSET = 60
+# Median note of a chart people can sing, and the band left untouched.
+# Retail songs have medians from 47 to 73 and a median-of-medians of 61.
+SINGABLE_CENTRE = 60
+SINGABLE_RANGE = (48, 72)
 
 
 class BuildError(Exception):
@@ -212,8 +216,29 @@ def is_duet(song: dict) -> bool:
     return len({note["player"] for note in song["notes"]}) > 1
 
 
+def octave_shift(song: dict) -> int:
+    """Semitones to move a chart into a range someone can actually sing.
+
+    UltraStar scores by pitch class, so the octave a chart is written in is
+    arbitrary and authors do not agree: taking pitch 0 as middle C puts some
+    charts around MIDI 128, three octaves above anything a person produces.
+    Let's Sing draws an absolute pitch bar, so the octave has to be right.
+
+    Charts already sitting in SINGABLE_RANGE are left alone -- a low male part
+    is not an error to be centred away. Anything outside moves by whole octaves,
+    which is musically neutral here, landing as near SINGABLE_CENTRE as it can.
+
+    Measured on the retail French pack: median note 61, songs spanning 47-73.
+    """
+    midi = sorted(n["pitch"] + MIDI_OFFSET for n in song["notes"])
+    median = midi[len(midi) // 2]
+    if SINGABLE_RANGE[0] <= median <= SINGABLE_RANGE[1]:
+        return 0
+    return 12 * min(range(-8, 9), key=lambda k: abs(median + 12 * k - SINGABLE_CENTRE))
+
+
 def build_voice(notes: list[dict], breaks: list[int], clock, song_end: float,
-                bonus_notes: bool):
+                bonus_notes: bool, transpose: int = 0):
     """Return the (pages, lyrics, notes_full) layers for one singer."""
     if not notes:
         return [], [], []
@@ -225,7 +250,7 @@ def build_voice(notes: list[dict], breaks: list[int], clock, song_end: float,
     for index, note in enumerate(notes):
         t1 = clock(note["start"])
         t2 = clock(note["start"] + note["length"])
-        midi = note["pitch"] + MIDI_OFFSET
+        midi = note["pitch"] + MIDI_OFFSET + transpose
 
         if note["kind"] == "F":
             # Freestyle notes carry no scored lyric; retail files write '-'
@@ -243,7 +268,8 @@ def build_voice(notes: list[dict], breaks: list[int], clock, song_end: float,
 
 
 def build_vxla(song: dict, clock, song_end: float, language: str,
-               bonus_notes: bool, feat: bool = False) -> str:
+               bonus_notes: bool, feat: bool = False,
+               transpose: int | None = None) -> str:
     """Render a .vxla annotation file.
 
     The game ships two charts per song and they are not the same document:
@@ -260,9 +286,11 @@ def build_vxla(song: dict, clock, song_end: float, language: str,
     duet = is_duet(song)
     voice1 = [n for n in song["notes"] if n["player"] == 1] if duet else song["notes"]
     voice2 = [n for n in song["notes"] if n["player"] != 1] if duet else []
+    # One shift for the whole song: the two voices must stay in the same key.
+    shift = octave_shift(song) if transpose is None else transpose
 
     pages, lyrics, notes_full = build_voice(voice1, breaks, clock, song_end,
-                                            bonus_notes)
+                                            bonus_notes, shift)
 
     parts = ['<?xml version="1.0" encoding="UTF-8"?>\r\n\r\n',
              '<AnnotationFile version="3.0">\r\n']
@@ -278,7 +306,7 @@ def build_vxla(song: dict, clock, song_end: float, language: str,
     parts.append(interval_layer("notes_full", notes_full))
     if feat:
         pages2, lyrics2, notes2 = build_voice(voice2, breaks, clock, song_end,
-                                              bonus_notes)
+                                              bonus_notes, shift)
         parts.append(interval_layer("pages2", pages2))
         parts.append(interval_layer("lyrics2", lyrics2))
         parts.append(interval_layer("notes2_full", notes2))
@@ -475,6 +503,33 @@ def cmd_init(args) -> int:
     return 0
 
 
+def song_length(song: dict, tags: dict, clock, duration: float) -> float:
+    """Where the chart ends, never past the end of the audio."""
+    if tags.get("END"):
+        return min(parse_number(tags["END"]) / 1000.0, duration)
+    last = song["notes"][-1]
+    return min(clock(last["start"] + last["length"]) + 1.0, duration)
+
+
+def write_charts(songs: Path, song_id: str, song: dict, clock, song_end: float,
+                 tags: dict, args) -> int:
+    """Write both .vxla files and report the transposition applied."""
+    language = (tags.get("LANGUAGE") or args.language).lower()
+    bonus = not getattr(args, "no_bonus_notes", False)
+    transpose = getattr(args, "transpose", None)
+    shift = octave_shift(song) if transpose is None else transpose
+    if shift:
+        print(f"    transposed {shift:+d} semitones into singing range")
+
+    (songs / "vxla" / f"{song_id}.vxla").write_bytes(
+        build_vxla(song, clock, song_end, language, bonus,
+                   transpose=shift).encode("utf-8"))
+    (songs / "vxla_feat" / f"{song_id}_feat.vxla").write_bytes(
+        build_vxla(song, clock, song_end, language, bonus, feat=True,
+                   transpose=shift).encode("utf-8"))
+    return shift
+
+
 def resolve_asset(tags: dict, key: str, txt_path: Path, override: str | None):
     """Locate a media file referenced by an UltraStar tag."""
     if override:
@@ -509,11 +564,23 @@ def cmd_add(args) -> int:
     # id -- "Dernière Danse" by Kyo collides with the retail pack's entry --
     # and overwriting silently destroys the audio, chart and cover already there.
     existing = {s["id"]: s for s in load_catalog(pack)["songs"]}
-    if song_id in existing and not args.replace:
+    if song_id in existing and not args.replace and not args.charts_only:
         other = existing[song_id]
         raise BuildError(
             f"{song_id} is already in this pack ({other['artist']} - {other['title']}). "
             f"Pass --replace to overwrite it, or --id to give this song another name.")
+
+    if args.charts_only:
+        # Rewriting the two .vxla files after a converter fix should not cost
+        # an hour of re-encoding audio that has not changed.
+        songs = pack / "Songs"
+        existing_audio = songs / "audio" / f"{song_id}.ogg"
+        if not existing_audio.exists():
+            raise BuildError(f"--charts-only needs {song_id} already in the pack")
+        song_end = song_length(song, tags, clock, probe_duration(existing_audio))
+        write_charts(songs, song_id, song, clock, song_end, tags, args)
+        print(f"[{song_id}] charts rewritten")
+        return 0
 
     ffmpeg = require_ffmpeg()
     audio_src = (resolve_asset(tags, "MP3", txt, args.audio)
@@ -524,11 +591,7 @@ def cmd_add(args) -> int:
     video_src = resolve_asset(tags, "VIDEO", txt, args.video)
 
     duration = probe_duration(audio_src)
-    if tags.get("END"):
-        song_end = min(parse_number(tags["END"]) / 1000.0, duration)
-    else:
-        last_note = song["notes"][-1]
-        song_end = min(clock(last_note["start"] + last_note["length"]) + 1.0, duration)
+    song_end = song_length(song, tags, clock, duration)
     songs = pack / "Songs"
     duet = is_duet(song)
 
@@ -557,12 +620,7 @@ def cmd_add(args) -> int:
 
     print("  vxla" + ("  (P2 -> the *2 layers of _feat)" if duet
                       else "  (_feat second-voice layers left empty)"))
-    language = (tags.get("LANGUAGE") or args.language).lower()
-    bonus = not args.no_bonus_notes
-    (songs / "vxla" / f"{song_id}.vxla").write_bytes(
-        build_vxla(song, clock, song_end, language, bonus).encode("utf-8"))
-    (songs / "vxla_feat" / f"{song_id}_feat.vxla").write_bytes(
-        build_vxla(song, clock, song_end, language, bonus, feat=True).encode("utf-8"))
+    write_charts(songs, song_id, song, clock, song_end, tags, args)
 
     print("  beats")
     beats = build_beats(song_id, parse_number(tags["BPM"]), duration)
@@ -774,6 +832,12 @@ def main(argv=None) -> int:
     p.add_argument("--coop", action="store_true")
     p.add_argument("--no-bonus-notes", action="store_true",
                    help="do not turn UltraStar golden notes into #h bonus notes")
+    p.add_argument("--transpose", type=int,
+                   help="semitones to shift the chart, overriding the automatic "
+                        "octave correction; 0 disables it")
+    p.add_argument("--charts-only", action="store_true",
+                   help="rewrite only the two .vxla files for a song already in "
+                        "the pack, leaving its audio and cover alone")
     p.set_defaults(func=cmd_add)
 
     p = sub.add_parser("gp4", help="refresh Project.gp4 from the files on disk")

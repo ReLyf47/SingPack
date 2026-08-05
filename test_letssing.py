@@ -305,6 +305,44 @@ def test_gp4_keeps_the_existing_content_id():
     assert "<volume_ts>2021-02-03 10:00:00</volume_ts>" in gp4
 
 
+def chart_with_pitches(pitches):
+    lines = ["#TITLE:T", "#ARTIST:A", "#BPM:120", "#GAP:0"]
+    lines += [f": {i * 4} 4 {p} x" for i, p in enumerate(pitches)]
+    lines.append("E")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "song.txt"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return letssing.parse_ultrastar(path)
+
+
+def test_octave_shift_leaves_singable_charts_alone():
+    """A low male part is not an error to be centred away."""
+    # UltraStar pitch -8..0 -> MIDI 52..60, median 56: fine as written
+    assert letssing.octave_shift(chart_with_pitches([-8, -6, -4, -2, 0])) == 0
+    # median MIDI 72 sits on the edge of the band and stays put
+    assert letssing.octave_shift(chart_with_pitches([12, 12, 12])) == 0
+
+
+def test_octave_shift_rescues_impossible_charts():
+    """Some charts are written three octaves above anything singable."""
+    # UltraStar pitch 68 -> MIDI 128, far above any voice
+    assert letssing.octave_shift(chart_with_pitches([66, 68, 70])) == -72
+    # and charts written far too low come back up: MIDI 22 -> 58, three octaves
+    assert letssing.octave_shift(chart_with_pitches([-40, -38, -36])) == 36
+
+
+def test_transposition_applies_to_both_voices():
+    """The two voices of a duet must not end up in different keys."""
+    song = parse_duet()
+    clock = letssing.make_clock(song["tags"])
+    feat = letssing.build_vxla(song, clock, 8.0, "english", True,
+                               feat=True, transpose=-12)
+    first = [v for _, _, v in intervals(feat, "notes_full")]
+    second = [v for _, _, v in intervals(feat, "notes2_full")]
+    assert first == ["#p48#.One", "#p50#.sings"], first
+    assert second == ["#p52#.Two", "#p53#.answers"], second
+
+
 def test_refuses_to_overwrite_an_existing_song():
     """Two different songs can derive the same id; silence would lose one."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -324,7 +362,7 @@ def test_refuses_to_overwrite_an_existing_song():
         try:
             letssing.cmd_add(argparse.Namespace(
                 song=str(song), pack=str(pack), id=None, replace=False,
-                audio=None, cover=None, video=None))
+                charts_only=False, audio=None, cover=None, video=None))
         except letssing.BuildError as exc:
             assert "DerniereDanse" in str(exc)
             assert "--replace" in str(exc)
