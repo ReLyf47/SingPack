@@ -30,6 +30,7 @@ UltraStar .txt + your audio  ──letssing.py──▶  pack folder  ──PkgT
 | **[docs/PACKAGING.md](docs/PACKAGING.md)** | Turning a pack into an installable `ac.pkg` |
 | **[docs/FORMATS.md](docs/FORMATS.md)** | The reverse-engineered file formats |
 | **[LEGAL.md](LEGAL.md)** | Scope, licensing, what you need to own |
+| **[AGENTS.md](AGENTS.md)** | Machine-oriented entry point for automated agents |
 
 ## Requirements
 
@@ -95,4 +96,5 @@ build.sh              batch-convert a folder of songs
 build.bat             Windows drag-and-drop wrapper, one song
 docs/                 see the table above
 LEGAL.md              scope, licensing, what you need to own
+AGENTS.md             capability manifest for automated agents
 ```
