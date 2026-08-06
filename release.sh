@@ -17,6 +17,11 @@ OUT=${1:-letssing-boilerplate-src.zip}
 NAME=letssing-boilerplate
 EPOCH=202601010000          # fixed mtime: the build time is nobody's business
 
+# Left out of the archive. The banner is page decoration and would be 80% of the
+# download; its alt text carries the same meaning to anyone reading the README
+# as a file.
+EXCLUDE='docs/banner.jpg'
+
 cd "$(dirname "$0")"
 OUT=$(cd "$(dirname "$OUT")" 2>/dev/null && pwd)/$(basename "$OUT") || OUT=$PWD/$OUT
 
@@ -30,6 +35,10 @@ trap 'rm -rf "$work"' EXIT
 
 mkdir "$work/$NAME"
 git archive HEAD | tar -x -C "$work/$NAME"
+while read -r drop; do
+    [ -z "$drop" ] && continue
+    rm -f "$work/$NAME/$drop"
+done <<< "$EXCLUDE"
 find "$work/$NAME" -exec touch -t "$EPOCH" {} +
 
 rm -f "$OUT"
@@ -45,7 +54,7 @@ if [ -n "$(unzip -z "$OUT" 2>/dev/null | tail -n +2)" ]; then
     note "archive carries a comment"
 fi
 
-want=$(git ls-files | wc -l | tr -d ' ')
+want=$(git ls-files | grep -vxF "$EXCLUDE" | wc -l | tr -d ' ')
 got=$(unzip -l "$OUT" | awk -v n="$NAME/" 'index($NF, n) == 1 && $NF !~ /\/$/' | wc -l | tr -d ' ')
 [ "$want" = "$got" ] || note "$want tracked files, $got in the archive"
 
