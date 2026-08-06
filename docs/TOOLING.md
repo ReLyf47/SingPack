@@ -118,21 +118,49 @@ wine radvideo64.exe Bink2c "$(winepath -w in.avi)" "$(winepath -w out.bk2)" /O
 So bulk encoding is not blocked by licensing, contrary to what the free-tools
 download page suggests.
 
-**It is blocked by Wine, for now.** Under Wine 9.0 on Apple Silicon the
-compressor starts, fails to decode the AVI through Wine's GStreamer media
-backend, and exits without writing a file:
+**Feed it images, not video.** Bink's own AVI and QuickTime readers go through
+Wine's media backend and fail there:
 
 ```
 GStreamer-Video-CRITICAL: gst_video_info_from_caps: assertion 'gst_caps_is_fixed (caps)' failed
 ```
 
-Two avenues, neither tried yet. Bink's input is documented as an "Input Graphics
-File" and it has historically accepted **numbered image sequences**, which would
-bypass Windows video codecs entirely — `ffmpeg` can emit one. Failing that, the
-same command should work unchanged on a real Windows machine.
+Its help text also lists image sequences as valid input, and those bypass the
+media backend entirely. `letssing.py` uses two shapes:
 
-Until one of those is confirmed, use `--no-video`: a song with no `.bk2` plays
-normally on a black background.
+| Input | Syntax | Used for |
+|---|---|---|
+| numbered sequence | `f?????.png*1-5593` | a real source video |
+| list file | `frames.lst`, one path per line | a still background |
+
+The list file is what makes bulk work: the same PNG named on every line, so a
+four-minute background costs one 4 KB image on disk instead of six thousand
+frames.
+
+**Use PNG.** JPEG frames crash Wine outright with a page fault. PNG costs about
+7.5 GB of transient disk for a full song, deleted after the encode, which rules
+out running several in parallel.
+
+`/D` caps the data rate in bytes per second and is honoured to the kilobyte:
+
+| `--video-bitrate` | Result for a 220 s song |
+|---|---|
+| `300000` | 59 MB — matches retail, which runs at 298 KB/s |
+| `100000` (default) | 22 MB, measured |
+| `50000` | 11 MB |
+| still background | ~0.7 MB |
+
+Expect roughly six minutes per song under Wine.
+
+### The revision caveat
+
+This encoder writes bitstream revision **`KB2n`**; the retail videos are
+**`KB2j`**, and there is no switch to emit an older one — the binary knows `KB2f`
+through `KB2n` but only writes the newest.
+
+Bink decoders read older revisions, never newer. **Whether the game accepts
+`KB2n` is untested.** If it does not, the fallback is `--no-video`: a song with
+no `.bk2` plays normally on a black background.
 
 ### Checking the result
 
@@ -150,7 +178,7 @@ Enable the FTP server in the GoldHEN menu (*Server Settings → FTP Server*, por
 2121), then use any FTP client or plain `curl`:
 
 ```bash
-curl --list-only "ftp://192.168.1.94:2121/user/app/"
+curl --list-only "ftp://<ps4-ip>:2121/user/app/"
 ```
 
 FileZilla works; if it refuses to connect, set the username to anything and leave

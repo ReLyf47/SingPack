@@ -28,7 +28,7 @@ With the console on and GoldHEN's FTP server running:
 
 ```bash
 curl -C - --retry 3 -o ac-original.pkg \
-  "ftp://192.168.1.94:2121/user/addcont/CUSA46879/LS2025FRADLC0000/ac.pkg"
+  "ftp://<ps4-ip>:2121/user/addcont/CUSA46879/LS2025FRADLC0000/ac.pkg"
 ```
 
 > **Check the size.** A dropped FTP connection makes `curl` exit 0 on a truncated
@@ -131,7 +131,7 @@ where the GoldHEN package installer looks:
 
 ```bash
 curl -T rebuilt/EP3617-CUSA46879_00-LS2025FRADLC0000.pkg \
-  "ftp://192.168.1.94:2121/user/data/pkg/mypack.pkg"
+  "ftp://<ps4-ip>:2121/user/data/pkg/mypack.pkg"
 ```
 
 Expect roughly 700 KB/s, so around an hour for a 2.4 GB pack. Verify the size on
