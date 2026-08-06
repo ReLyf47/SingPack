@@ -158,9 +158,12 @@ This encoder writes bitstream revision **`KB2n`**; the retail videos are
 **`KB2j`**, and there is no switch to emit an older one — the binary knows `KB2f`
 through `KB2n` but only writes the newest.
 
-Bink decoders read older revisions, never newer. **Whether the game accepts
-`KB2n` is untested.** If it does not, the fallback is `--no-video`: a song with
-no `.bk2` plays normally on a black background.
+Bink decoders read older revisions, never newer, so this looked like it might be
+fatal. **It is not: the game plays `KB2n` fine.** Confirmed on hardware with a
+22 MB video at 98 KB/s.
+
+If a future game build ever refuses one, the fallback is `--no-video`: a song
+with no `.bk2` plays normally on a black background.
 
 ### Checking the result
 
@@ -168,9 +171,10 @@ no `.bk2` plays normally on a black background.
 xxd -l 32 song.bk2
 ```
 
-The first four bytes must be `KB2j`. Width and height follow at offsets 0x14 and
-0x18 — `0005` then `d002` little-endian, i.e. 1280×720. A file starting `BIKi` is
-Bink 1 and the game will not take it.
+The first four bytes must start `KB2` — the retail files say `KB2j`, this encoder
+writes `KB2n`, and the game reads both. Width and height follow at offsets 0x14
+and 0x18: `0005` then `d002` little-endian, i.e. 1280×720. A file starting `BIKi`
+is Bink 1 and the game will not take it.
 
 ## Connecting to the PS4
 

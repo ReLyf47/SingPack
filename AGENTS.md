@@ -231,10 +231,9 @@ re-extract — returns byte-identical `.vxla` and `.ogg`.
 AVI and QuickTime readers fail through Wine's media backend; `.LST` list files and
 numbered sequences bypass it. JPEG frames crash Wine with a page fault — use PNG.
 
-**Not verified.** Whether the game's Bink runtime accepts bitstream revision
-`KB2n`, which is what the current RAD Video Tools writes; retail videos are
-`KB2j`, and the encoder has no switch to emit an older revision. Until this is
-settled, prefer `--no-video`.
+Bink video encodes under Wine and **the game plays it**: the current RAD Video
+Tools writes revision `KB2n` where retail videos are `KB2j`, and both are
+accepted. Confirmed on hardware.
 
 **Unresolved.** What the `feat` tag on a `segments` interval means. It is not the
 second voice — solo songs carry it, and every tagged section is full of notes.

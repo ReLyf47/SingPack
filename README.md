@@ -12,7 +12,8 @@ console installs comes out. The game is never patched — its microphone handlin
 scoring, duet modes and UI all stay exactly as shipped. Only the song library
 changes.
 
-**This works.** A 216-song pack has been built, installed and played.
+**This works, end to end.** A 216-song pack has been built, installed and
+played, background video included.
 
 > Read **[LEGAL.md](LEGAL.md)** first. Short version: own the game, own the
 > music, keep what you build to yourself.
@@ -78,7 +79,7 @@ hold.
 | PKG extract → edit → rebuild → re-extract | contents byte-identical |
 | Installed and played on a console | **yes** — song list, previews, audio, lyrics, scoring |
 | Songs shipped without a background video | **yes** — they play, on a black background |
-| Bink video encoding | CLI compressor found; blocked by Wine's media backend |
+| Bink video encoding | **yes** — under Wine, via image sequences |
 | What the `segments` "feat" tag does | unresolved, see [FORMATS.md](docs/FORMATS.md) |
 
 Three bugs found the hard way, each now guarded by a test: `ffmpeg` eating the
