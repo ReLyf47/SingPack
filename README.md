@@ -70,23 +70,43 @@ Start with <https://github.com/UltraStar-Deluxe/songs> — 39 Creative Commons
 songs with audio included, so your first pack uses nothing you cannot lawfully
 hold.
 
-## What works, and what is still unknown
+## Status
+
+Every step is verified on hardware. Nothing in the chain is theoretical.
 
 | | |
 |---|---|
-| Converter and formats | verified, 21 self-checks |
+| Converter and formats | 21 self-checks |
 | Bulk conversion | 191 charts in one run, 0 failures |
 | PKG extract → edit → rebuild → re-extract | contents byte-identical |
-| Installed and played on a console | **yes** — song list, previews, audio, lyrics, scoring |
-| Songs shipped without a background video | **yes** — they play, on a black background |
-| Bink video encoding | **yes** — under Wine, via image sequences |
-| What the `segments` "feat" tag does | unresolved, see [FORMATS.md](docs/FORMATS.md) |
+| Song list, previews, audio, lyrics, scoring | ✅ played on console |
+| Duets, second voice in the `*2` layers | ✅ |
+| Pitch, after automatic transposition | ✅ |
+| Songs shipped with no `.bk2` | ✅ play, on a black background |
+| Bink video, encoded under Wine | ✅ including revision `KB2n` |
 
-Three bugs found the hard way, each now guarded by a test: `ffmpeg` eating the
-caller's stdin and silently dropping every other song in a batch; title-derived
-ids silently overwriting songs already in a pack; and charts landing octaves
-above anything singable because UltraStar scores by pitch class and does not care
-which octave a chart is written in.
+The largest pack built this way holds **216 songs at 2.4 GB**, of which 191 came
+from UltraStar charts and 25 are the retail French songs, kept in place.
+
+One thing remains unexplained: what the `feat` tag on a `segments` interval
+means. It is not the second voice — solo songs carry it too. The converter emits
+sections untagged and nothing appears to suffer. See
+[FORMATS.md](docs/FORMATS.md).
+
+### Bugs worth knowing about
+
+Four, each found the hard way and each now guarded by a test or a check. All four
+were silent — no error, no crash, just wrong output:
+
+- `ffmpeg` inherits stdin and ate a `find | while read` loop's input, dropping
+  every other song in a batch. 96 of 191 converted; the rest reported "no txt"
+  while having one.
+- Song ids derive from the title, so two recordings of the same song collide and
+  the second overwrote the first's audio, chart and cover.
+- UltraStar scores by pitch class, so charts are written in arbitrary octaves.
+  88 of 191 landed outside any human range, some near MIDI 128.
+- FTP transfers truncate and `curl` still exits 0 — a 1.3 GB pull stopped at
+  654 MB reporting success.
 
 ## Layout
 
