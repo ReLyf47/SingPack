@@ -114,6 +114,7 @@ were silent — no error, no crash, just wrong output:
 letssing.py           the converter and pack manager
 test_letssing.py      self-check, run it after touching the converter
 build.sh              batch-convert a folder of songs
+release.sh            build a distributable archive, and check it for leaks
 build.bat             Windows drag-and-drop wrapper, one song
 docs/                 see the table above
 LEGAL.md              scope, licensing, what you need to own
