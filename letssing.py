@@ -603,7 +603,8 @@ def cmd_add(args) -> int:
     # id -- "Dernière Danse" by Kyo collides with the retail pack's entry --
     # and overwriting silently destroys the audio, chart and cover already there.
     existing = {s["id"]: s for s in load_catalog(pack)["songs"]}
-    if song_id in existing and not args.replace and not args.charts_only:
+    if song_id in existing and not args.replace and not (args.charts_only
+                                                        or args.video_only):
         other = existing[song_id]
         raise BuildError(
             f"{song_id} is already in this pack ({other['artist']} - {other['title']}). "
@@ -619,6 +620,33 @@ def cmd_add(args) -> int:
         song_end = song_length(song, tags, clock, probe_duration(existing_audio))
         write_charts(songs, song_id, song, clock, song_end, tags, args)
         print(f"[{song_id}] charts rewritten")
+        return 0
+
+    if args.video_only:
+        # Adding backgrounds to a finished pack. Re-encoding the audio would
+        # add nothing and, over a whole library, hours.
+        songs = pack / "Songs"
+        existing_audio = songs / "audio" / f"{song_id}.ogg"
+        if not existing_audio.exists():
+            raise BuildError(f"--video-only needs {song_id} already in the pack")
+        video_src = resolve_asset(tags, "VIDEO", txt, args.video)
+        if video_src is None:
+            print(f"[{song_id}] no source video, left as is")
+            return 0
+        bink_exe = args.bink_exe or shutil.which("radvideo64.exe")
+        if not bink_exe:
+            raise BuildError("--video-only needs --bink-exe")
+        duration = probe_duration(existing_audio)
+        print(f"[{song_id}] video")
+        stage_dir = pack / "_stage" / song_id
+        bk2 = songs / "videos" / f"{song_id}.bk2"
+        try:
+            spec, frames = stage_frames(require_ffmpeg(), video_src, stage_dir,
+                                        duration, args.video_color)
+            encode_bink(bink_exe, spec, bk2, args.video_bitrate)
+            print(f"    {frames} frames, {bk2.stat().st_size / 1e6:.1f} MB")
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
         return 0
 
     ffmpeg = require_ffmpeg()
@@ -887,6 +915,9 @@ def main(argv=None) -> int:
     p.add_argument("--charts-only", action="store_true",
                    help="rewrite only the two .vxla files for a song already in "
                         "the pack, leaving its audio and cover alone")
+    p.add_argument("--video-only", action="store_true",
+                   help="encode only the background video for a song already in "
+                        "the pack; skips songs whose chart names no video")
     p.set_defaults(func=cmd_add)
 
     p = sub.add_parser("gp4", help="refresh Project.gp4 from the files on disk")

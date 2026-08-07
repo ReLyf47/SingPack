@@ -362,7 +362,8 @@ def test_refuses_to_overwrite_an_existing_song():
         try:
             letssing.cmd_add(argparse.Namespace(
                 song=str(song), pack=str(pack), id=None, replace=False,
-                charts_only=False, audio=None, cover=None, video=None))
+                charts_only=False, video_only=False,
+                audio=None, cover=None, video=None))
         except letssing.BuildError as exc:
             assert "DerniereDanse" in str(exc)
             assert "--replace" in str(exc)
