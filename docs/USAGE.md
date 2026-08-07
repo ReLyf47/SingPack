@@ -107,18 +107,24 @@ Bracketed markers in the title are dropped, so `Eté 90 [DUET]` is listed as
 Confirmed on a console: **a song with no `.bk2` appears in the list and plays
 normally, on a black background.** Lyrics, pitch bar and scoring are unaffected.
 
-That matters because the Bink video is roughly 50 MB of a song's 55 MB, and RAD
-ships no command-line encoder in its free tools, only a Windows GUI, which does
-run under Wine. Encoding 200 songs means 200 trips through a dialog box.
+That matters because video is most of a song's weight and all of its encoding
+time. Pass `--bink-exe` to get one, leave it out and the song ships without.
 
 | | Per song | 200 songs |
 |---|---|---|
 | `--no-video` | ~5 MB | ~1 GB |
-| with video | ~55 MB | ~11 GB |
+| `--video-bitrate 100000` | ~22 MB | ~4 GB |
+| `--video-bitrate 300000`, retail quality | ~50 MB | ~10 GB |
 
-So `--no-video` is the sensible default for a library, and individual songs can
-get a real background later. `--video-color` renders a solid colour instead,
-though that still needs one Bink pass per song.
+**Encoding is the expensive part**, not the size: around ten minutes a song under
+Wine with two running in parallel, so a 200-song library is most of a day. See
+[TOOLING.md](TOOLING.md#rad-video-tools-optional-for-background-videos) for what
+governs that.
+
+The practical shape, and what this pack does: `--no-video` for the library, then
+a second pass with `--video-only --video-bitrate 300000` over the handful of
+songs that actually get watched. Twenty songs is a couple of hours rather than
+twenty.
 
 ## Ids collide, and `add` stops when they do
 

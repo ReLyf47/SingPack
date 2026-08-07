@@ -244,4 +244,4 @@ The converter emits sections untagged.
 Do not: redistribute built packs, help source copyrighted recordings, publish
 extracted retail songs, or bypass any protection measure. The formats here were
 read from a filesystem the console mounts in the clear; nothing was decrypted.
-[LEGAL.md](LEGAL.md) is the full statement.
+[LEGAL.md](LEGAL.md) is the full statement. The code itself is MIT, see [LICENSE](LICENSE).

@@ -16,7 +16,7 @@ reads its own DLC exactly as shipped; only the contents of that DLC change.
 
 ## What this repository contains
 
-- Python source, written from scratch, MIT-style permissive intent.
+- Python source, written from scratch, MIT licensed. See [LICENSE](LICENSE).
 - Documentation of file layouts observed on a running system.
 - No game code, no game assets, no audio, no video, no lyrics, no note charts.
 - No copy of any third-party tool.

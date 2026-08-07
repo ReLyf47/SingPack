@@ -1,5 +1,9 @@
 # Let's Sing 2025 custom DLC song pack boilerplate
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
+[![No dependencies](https://img.shields.io/badge/dependencies-none-brightgreen.svg)](letssing.py)
+
 ![A karaoke setup: a TV showing scrolling lyrics with a score and a pitch bar, a
 PS4 and controller on the table, a microphone beside them, neon music notes and
 audio bars in the background.](docs/banner.jpg)
@@ -32,6 +36,7 @@ UltraStar .txt + your audio  ──letssing.py──▶  pack folder  ──PkgT
 | **[docs/FORMATS.md](docs/FORMATS.md)** | The reverse-engineered file formats |
 | **[LEGAL.md](LEGAL.md)** | Scope, licensing, what you need to own |
 | **[AGENTS.md](AGENTS.md)** | Machine-oriented entry point for automated agents |
+| **[CONTRIBUTING.md](CONTRIBUTING.md)** | Open questions, and how to report what you observe |
 
 ## Requirements
 
@@ -85,8 +90,13 @@ Every step is verified on hardware. Nothing in the chain is theoretical.
 | Songs shipped with no `.bk2` | ✅ play, on a black background |
 | Bink video, encoded under Wine | ✅ including revision `KB2n` |
 
-The largest pack built this way holds **216 songs at 2.4 GB**, of which 191 came
-from UltraStar charts and 25 are the retail French songs, kept in place.
+The largest pack built this way holds **216 songs at 3.5 GB**: 191 converted from
+UltraStar charts, 25 retail French songs kept in place, and background video on
+the two dozen a child is likely to pick.
+
+That split is the useful shape. Video is all of the encoding time and most of the
+weight, so a library ships without it and gets a second pass over the songs that
+are actually watched.
 
 One thing remains unexplained: what the `feat` tag on a `segments` interval
 means. It is not the second voice: solo songs carry it too. The converter emits
@@ -119,4 +129,26 @@ build.bat             Windows drag-and-drop wrapper, one song
 docs/                 see the table above
 LEGAL.md              scope, licensing, what you need to own
 AGENTS.md             capability manifest for automated agents
+CONTRIBUTING.md       open questions worth answering
+LICENSE               MIT
 ```
+
+## Credits
+
+This exists because other people did the hard parts first.
+
+- **[UltraStar](https://usdb.animux.de) chart authors**, who have been timing
+  lyrics by hand for twenty years. Every song here is somebody's evening.
+- **[LibOrbisPkg](https://github.com/maxton/LibOrbisPkg)** by maxton, which reads
+  and writes PS4 packages on any platform and is why none of this needs Windows.
+- **The GBAtemp Let's Sing threads**, which established that the game could be
+  modded at all. This is the PS4 half of a road they mapped on Switch.
+- **[UltraStar-Deluxe/songs](https://github.com/UltraStar-Deluxe/songs)**, for
+  Creative Commons charts with audio, so a first pack can be built from material
+  that is unambiguously yours to use.
+
+## License
+
+MIT, see [LICENSE](LICENSE). That covers the code and the documentation in this
+repository. It does not cover anything you put through it: read
+[LEGAL.md](LEGAL.md) before building a pack.
