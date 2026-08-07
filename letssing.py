@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import unicodedata
 from pathlib import Path
 
@@ -467,9 +468,39 @@ def encode_bink(bink_exe: str, spec: str, dst: Path, bitrate: int) -> None:
     cmd = [] if os.name == "nt" or not bink_exe.lower().endswith(".exe") else ["wine"]
     cmd += [bink_exe, "Bink2c", spec, windows_path(dst),
             f"/F{VIDEO_FPS}", "/V200+6144", f"/D{bitrate}", "/O"]
-    run(cmd)
+    run_watched(cmd, [dst, dst.with_suffix(".bk2.tmp")])
     if not dst.exists() or dst.read_bytes()[:3] != b"KB2":
         raise BuildError(f"Bink wrote no usable file at {dst}")
+
+
+def run_watched(cmd: list[str], outputs: list[Path], stall: int = 180,
+                poll: float = 3.0) -> None:
+    """Run a command, and stop waiting once its output stops growing.
+
+    Bink creates a window, so it cannot run under Wine with the graphics driver
+    disabled, and anything that puts a dialog on that window blocks forever. A
+    batch that hits one waits until someone notices.
+
+    Rather than trust it to exit, watch the file it is writing. Progress is
+    growth; the process is given `stall` seconds of no growth before being
+    killed. Whether that killed a hang or a finished process that would not quit
+    does not matter here: the caller checks the output is a valid Bink file
+    either way.
+    """
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    largest = 0
+    last_growth = time.monotonic()
+    while proc.poll() is None:
+        time.sleep(poll)
+        size = max((p.stat().st_size for p in outputs if p.exists()), default=0)
+        if size > largest:
+            largest, last_growth = size, time.monotonic()
+        elif time.monotonic() - last_growth > stall:
+            proc.kill()
+            proc.wait()
+            return
+    proc.wait()
 
 
 # ------------------------------------------------------------------- pack

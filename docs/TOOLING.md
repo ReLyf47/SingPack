@@ -174,6 +174,26 @@ encode in roughly a fifth of the time, and stage 95 MB instead of 340 MB.
 Timings here vary by a factor of two depending on what else the machine is doing.
 Measure on your own hardware before planning around a number.
 
+### It cannot run headless
+
+Bink2c creates a window, so Wine needs a graphics driver. Disabling it fails in
+seconds having written nothing:
+
+```
+err:winediag:nodrv_CreateWindow The graphics driver is missing. Check your build!
+```
+
+Wine's virtual desktop (`wine explorer /desktop=...`) was tried too and hung
+without producing output. Neither route works, so encoding needs a session with a
+display, which rules out driving this over plain SSH.
+
+A window also means a dialog can appear and block forever. `/O` removes the one
+that would otherwise fire on every overwrite, but `letssing.py` does not rely on
+that alone: it watches the output file and gives the encoder three minutes of no
+growth before killing it, then checks the result is a valid Bink file. A finished
+process that will not quit and a hang both end the same way, and neither stalls a
+batch overnight.
+
 ### The revision caveat
 
 This encoder writes bitstream revision **`KB2n`**; the retail videos are

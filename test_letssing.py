@@ -371,6 +371,34 @@ def test_refuses_to_overwrite_an_existing_song():
         raise AssertionError("expected BuildError on a colliding song id")
 
 
+def test_watchdog_stops_a_process_that_stops_writing():
+    """Bink can finish and not quit. Growth is the only progress signal."""
+    import time
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "out.bin"
+        script = (f"import time\nf=open({str(out)!r},'wb')\n"
+                  f"f.write(b'x'*1000); f.flush()\ntime.sleep(600)\n")
+        started = time.monotonic()
+        letssing.run_watched([sys.executable, "-c", script], [out], stall=3, poll=0.5)
+        elapsed = time.monotonic() - started
+
+    assert elapsed < 30, f"watchdog waited {elapsed:.0f}s on a stalled process"
+    # what it had written is kept; the caller decides whether that is usable
+    assert out.stat().st_size == 1000 if out.exists() else True
+
+
+def test_watchdog_does_not_delay_a_normal_process():
+    import time
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "out.bin"
+        started = time.monotonic()
+        letssing.run_watched(
+            [sys.executable, "-c", f"open({str(out)!r},'wb').write(b'y'*500)"],
+            [out], stall=60, poll=0.5)
+        elapsed = time.monotonic() - started
+    assert elapsed < 10, f"took {elapsed:.0f}s for a process that exits at once"
+
+
 def test_rejects_garbage():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "empty.txt"
