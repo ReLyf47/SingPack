@@ -1,7 +1,7 @@
 # Toolchain setup
 
 Three tools are needed, plus one optional. **None of the required ones is
-Windows-only** — the whole pipeline was developed and verified on macOS.
+Windows-only**. The whole pipeline was developed and verified on macOS.
 
 | Tool | Needed for | Platforms |
 |---|---|---|
@@ -12,7 +12,7 @@ Windows-only** — the whole pipeline was developed and verified on macOS.
 
 ## Python 3.9+
 
-<https://www.python.org/downloads/> — on Windows, tick **"Add python.exe to
+<https://www.python.org/downloads/>  on Windows, tick **"Add python.exe to
 PATH"** in the installer.
 
 ```bash
@@ -55,7 +55,7 @@ From <https://github.com/maxton/LibOrbisPkg/releases/tag/v0.2>:
 | `PkgTool.Core-osx-x64-0.2.231.zip` | macOS | runs on Apple Silicon under Rosetta |
 | `PkgTool.Core-linux-x64-0.2.231.zip` | Linux | |
 | `PkgTool-0.2.231.zip` | Windows | |
-| `PkgEditor-0.2.231.zip` | Windows | GUI, not needed — the CLI builds too |
+| `PkgEditor-0.2.231.zip` | Windows | GUI, not needed; the CLI builds too |
 
 `PkgTool` does everything: `pkg_makegp4` extracts and writes the build project,
 `pkg_build` rebuilds, `pkg_validate` checks hashes. The Windows-only GUI is
@@ -67,10 +67,10 @@ chmod +x pkgtool/PkgTool.Core
 ./pkgtool/PkgTool.Core          # prints the verb list
 ```
 
-## RAD Video Tools — optional, for background videos
+## RAD Video Tools (optional, for background videos)
 
 Only needed if you want real video behind the lyrics. A song without one plays
-normally on a black background — confirmed on hardware — and weighs roughly 5 MB
+normally on a black background, confirmed on hardware, and weighs roughly 5 MB
 against 55 MB with video, so skipping it is the sensible default for a library.
 See `--no-video` in [USAGE.md](USAGE.md#background-video).
 
@@ -108,7 +108,7 @@ RADVideo64.exe Bink2c    - run Bink 2 compressor
 RADVideo64.exe RADBatch  - run RAD batch editor
 ```
 
-and `Bink2c` carries a full switch list — `/O` to overwrite, `/(#` and `/)#` to
+and `Bink2c` carries a full switch list, `/O` to overwrite, `/(#` and `/)#` to
 scale, `/U#` to cap CPU count, `/@filename` for per-frame hint files:
 
 ```bash
@@ -145,7 +145,7 @@ out running several in parallel.
 
 | `--video-bitrate` | Result for a 220 s song |
 |---|---|
-| `300000` | 59 MB — matches retail, which runs at 298 KB/s |
+| `300000` | 59 MB, matches retail, which runs at 298 KB/s |
 | `100000` (default) | 22 MB, measured |
 | `50000` | 11 MB |
 | still background | ~0.7 MB |
@@ -155,7 +155,7 @@ Expect roughly six minutes per song under Wine.
 ### The revision caveat
 
 This encoder writes bitstream revision **`KB2n`**; the retail videos are
-**`KB2j`**, and there is no switch to emit an older one — the binary knows `KB2f`
+**`KB2j`**, and there is no switch to emit an older one: the binary knows `KB2f`
 through `KB2n` but only writes the newest.
 
 Bink decoders read older revisions, never newer, so this looked like it might be
@@ -171,8 +171,8 @@ with no `.bk2` plays normally on a black background.
 xxd -l 32 song.bk2
 ```
 
-The first four bytes must start `KB2` — the retail files say `KB2j`, this encoder
-writes `KB2n`, and the game reads both. Width and height follow at offsets 0x14
+The first four bytes must start `KB2`. Retail files say `KB2j` and this encoder
+writes `KB2n`; the game reads both. Width and height follow at offsets 0x14
 and 0x18: `0005` then `d002` little-endian, i.e. 1280×720. A file starting `BIKi`
 is Bink 1 and the game will not take it.
 
@@ -186,7 +186,7 @@ curl --list-only "ftp://<ps4-ip>:2121/user/app/"
 ```
 
 FileZilla works; if it refuses to connect, set the username to anything and leave
-the password blank. GoldHEN is not persistent — after a reboot you must re-run the
+the password blank. GoldHEN is not persistent, after a reboot you must re-run the
 exploit before the FTP server is available again.
 
 > Transfers can truncate and still report success. Always compare the byte count

@@ -7,7 +7,7 @@ then installed and played. The largest pack built this way held 216 songs at
 
 **This does not need Windows.** LibOrbisPkg ships `PkgTool.Core` for macOS and
 Linux and it both extracts and builds. Only optional Bink video encoding needs a
-Windows binary, and that runs under Wine — see [TOOLING.md](TOOLING.md).
+Windows binary, and that runs under Wine. See [TOOLING.md](TOOLING.md).
 
 Read [LEGAL.md](../LEGAL.md) first. In short: own the game, own the music, keep
 the result to yourself.
@@ -17,7 +17,7 @@ the result to yourself.
 The game mounts DLC by entitlement label. Whether it enumerates every installed
 add-on or matches a fixed list of labels is unknown (see
 [FORMATS.md](FORMATS.md#open-question)). Reusing the label the game already
-mounts — `LS2025FRADLC0000` — makes the question irrelevant.
+mounts, `LS2025FRADLC0000`, makes the question irrelevant.
 
 The cost is that your pack *replaces* the French songs unless you keep them. The
 procedure below extracts the retail pack first, so you append to it.
@@ -32,7 +32,7 @@ curl -C - --retry 3 -o ac-original.pkg \
 ```
 
 > **Check the size.** A dropped FTP connection makes `curl` exit 0 on a truncated
-> file — this happened during development, stopping at 654 MB of 1318 MB while
+> file. This happened during development, stopping at 654 MB of 1318 MB while
 > reporting success. Compare against the size the console reports, and re-run the
 > command above to resume if it is short. `-C -` continues rather than restarting.
 
@@ -54,7 +54,7 @@ The passcode is 32 zero characters. You can confirm it afterwards: the generated
 You get `name.txt`, `songs_fr.json`, `param.sfx`, `sce_sys/`, `Songs/` with its
 seven subfolders, and `Project.gp4`.
 
-Sanity-check the package first if you like — `pkg_validate ac-original.pkg`
+Sanity-check the package first if you like, `pkg_validate ac-original.pkg`
 prints one `[OK]` per hash and signature.
 
 ## 3. Add your songs
@@ -83,7 +83,7 @@ python3 letssing.py check extracted
 ```
 
 `check` reports a missing `.bk2` as a problem. If you are shipping without
-background video that is expected — read the list, confirm nothing else is wrong,
+background video that is expected, read the list, confirm nothing else is wrong,
 and carry on. It also flags a leftover `_stage/` folder, which must be deleted
 before packaging: it holds Bink input, not pack content.
 
@@ -97,7 +97,7 @@ python3 letssing.py gp4 extracted
 ```
 
 This preserves the existing `content_id`, passcode and timestamps, and skips
-`_stage/` and the project file itself. It prints the file count — check it grew
+`_stage/` and the project file itself. It prints the file count, check it grew
 by six per song added without video, seven with.
 
 ## 5. Rebuild
@@ -110,8 +110,7 @@ by six per song added without video, seven with.
 Output is `rebuilt/EP3617-CUSA46879_00-LS2025FRADLC0000.pkg`. Validation should
 print 25 `[OK]` lines and nothing else.
 
-The rebuilt file will not be the same size as the original even with no changes —
-PFS block layout differs. That is expected.
+The rebuilt file will not be the same size as the original even with no changes, PFS block layout differs. That is expected.
 
 To convince yourself the songs really made it in, extract the result and look:
 
@@ -121,7 +120,7 @@ To convince yourself the songs really made it in, extract the result and look:
 ls verify/uroot/Songs/vxla/
 ```
 
-Note the `uroot/` prefix — `pkg_extract` unpacks the outer filesystem, so the
+Note the `uroot/` prefix, `pkg_extract` unpacks the outer filesystem, so the
 song folders sit one level below where you might expect.
 
 ## 6. Install
@@ -135,7 +134,7 @@ curl -T rebuilt/EP3617-CUSA46879_00-LS2025FRADLC0000.pkg \
 ```
 
 Expect roughly 700 KB/s, so around an hour for a 2.4 GB pack. Verify the size on
-the console afterwards — FTP transfers here have been seen to truncate while
+the console afterwards, FTP transfers here have been seen to truncate while
 still reporting success.
 
 Make sure the console has room for the package **and** its installation at the
@@ -155,16 +154,16 @@ different:
 | Symptom | Look at |
 |---|---|
 | Song missing from the list | catalog entry, or the pack was not mounted |
-| Song listed but will not start | a missing file — run `letssing.py check` |
+| Song listed but will not start | a missing file, run `letssing.py check` |
 | Lyrics drift from the music | `#GAP` in the UltraStar file |
 | Lyrics in time but pitch bar wrong | pitch mapping, see [FORMATS.md](FORMATS.md) |
 | Words run together | syllable spacing, see [FORMATS.md](FORMATS.md#syllable-spacing) |
 | Black background | `.bk2` missing or not Bink 2 |
 | Half your songs absent | `gp4` was not re-run after adding them |
-| A song replaced by another | id collision — check the catalog for duplicates |
+| A song replaced by another | id collision, check the catalog for duplicates |
 
 **A song with no `.bk2` plays fine**, on a black background. Confirmed on
-hardware, despite every retail song having one — 15 of 15 in the base game, 25 of
+hardware, despite every retail song having one, 15 of 15 in the base game, 25 of
 25 in the French DLC. Lyrics, pitch bar and scoring are unaffected.
 
 To inspect what the game actually mounted, leave it on the song select screen and

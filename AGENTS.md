@@ -73,7 +73,7 @@ python3 letssing.py add <song.txt> --pack <pack_dir>
 - **Reads** the `.txt` plus the media its `#MP3`, `#COVER`, `#VIDEO` tags name
 - **Writes** up to seven files under `<pack>/Songs/*/` plus one catalog entry
 - **Returns** 0, or 1 with `error: ...` on stderr
-- **Enums** — `gender`: `Women|Men|Both`. `difficulty`:
+- **Enums**, `gender`: `Women|Men|Both`. `difficulty`:
   `VeryEasy|Easy|Medium|Hard|VeryHard`. `genre`: `Pop|Rock|Ballad`. `theme`:
   `Love|Deep|Party`. Anything else is rejected by argparse.
 
@@ -85,7 +85,7 @@ python3 letssing.py add <song.txt> --pack <pack_dir>
 | no `#MP3` and no `--audio` | `BuildError` |
 | `#VIDEO` holds a streaming descriptor (`v=<id>,co=...`) | treated as absent, not a path |
 | `--charts-only` on a song not yet in the pack | `BuildError` |
-| no `--bink-exe` | video silently skipped — this is intended, not an error |
+| no `--bink-exe` | video silently skipped; intended, not an error |
 
 ### `letssing.py check`
 
@@ -126,7 +126,7 @@ Batch wrapper over `add`.
 ```
 
 - One immediate subdirectory per song. Prefers a `*[MULTI].txt` chart when
-  present — that is the duet version — and adds it with `--coop`
+  present (that is the duet version) and adds it with `--coop`
 - Passes `--no-video`
 - **Returns** 0 only if every song converted
 
@@ -153,7 +153,7 @@ PkgTool.Core pkg_extract --passcode 0…0 <pkg> <dir>
 
 ```
 1. curl -C - -o ac-original.pkg "ftp://<ip>:2121/user/addcont/CUSA46879/LS2025FRADLC0000/ac.pkg"
-2. verify the byte count against the console — see §4
+2. verify the byte count against the console, see §4
 3. PkgTool.Core pkg_makegp4 --passcode 0…0 ac-original.pkg extracted
 4. ./build.sh <songs> extracted        (or letssing.py add, per song)
 5. python3 letssing.py check extracted
@@ -224,19 +224,19 @@ Formats in full: [docs/FORMATS.md](docs/FORMATS.md).
 
 **Verified on hardware.** A 216-song pack built, installed and played: song list,
 previews, audio, lyrics, scoring. Songs shipped without a `.bk2` appear and play
-on a black background. The package round trip — extract, edit, rebuild,
-re-extract — returns byte-identical `.vxla` and `.ogg`.
+on a black background. The package round trip (extract, edit, rebuild,
+re-extract) returns byte-identical `.vxla` and `.ogg`.
 
 **Verified on macOS.** Bink 2 encoding under Wine, via image sequences. Bink's own
 AVI and QuickTime readers fail through Wine's media backend; `.LST` list files and
-numbered sequences bypass it. JPEG frames crash Wine with a page fault — use PNG.
+numbered sequences bypass it. JPEG frames crash Wine with a page fault, use PNG.
 
 Bink video encodes under Wine and **the game plays it**: the current RAD Video
 Tools writes revision `KB2n` where retail videos are `KB2j`, and both are
 accepted. Confirmed on hardware.
 
 **Unresolved.** What the `feat` tag on a `segments` interval means. It is not the
-second voice — solo songs carry it, and every tagged section is full of notes.
+second voice: solo songs carry it, and every tagged section is full of notes.
 The converter emits sections untagged.
 
 ## 7. Scope

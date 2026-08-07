@@ -22,7 +22,7 @@ so songs added after the last `gp4` run are silently left out of the `.pkg`.
 ```
 
 Every immediate subdirectory of the source is expected to hold one `.txt` plus
-its media. Where a folder carries a `[MULTI]` chart that one wins — it is the
+its media. Where a folder carries a `[MULTI]` chart that one wins: it is the
 duet version, with the `P1` / `P2` split the game can use, and it is added with
 `--coop`.
 
@@ -66,7 +66,7 @@ The catalog fields are closed sets and `add` validates them:
 
 UltraStar scores by pitch class, so the octave a chart is written in is arbitrary
 and authors do not agree. Left alone, 88 of 191 real charts landed outside any
-human range — some around MIDI 128, three octaves above anything a voice
+human range, some around MIDI 128, three octaves above anything a voice
 produces. Let's Sing draws an absolute pitch bar, so this matters.
 
 `add` moves a chart by whole octaves, which is musically neutral here, and prints
@@ -93,7 +93,7 @@ Both voices always take the same transposition, or they would end up in differen
 keys.
 
 A song with no second voice gets empty `*2` layers, which is what the retail packs
-do — the first voice is never duplicated into them.
+do. The first voice is never duplicated into them.
 
 Bracketed markers in the title are dropped, so `Eté 90 [DUET]` is listed as
 `Eté 90`.
@@ -108,7 +108,7 @@ Confirmed on a console: **a song with no `.bk2` appears in the list and plays
 normally, on a black background.** Lyrics, pitch bar and scoring are unaffected.
 
 That matters because the Bink video is roughly 50 MB of a song's 55 MB, and RAD
-ships no command-line encoder in its free tools — only a Windows GUI, which does
+ships no command-line encoder in its free tools, only a Windows GUI, which does
 run under Wine. Encoding 200 songs means 200 trips through a dialog box.
 
 | | Per song | 200 songs |
@@ -147,11 +147,11 @@ python3 letssing.py add "Artist - Song/song.txt" --pack mypack --charts-only
 
 ## Where charts come from
 
-For testing, <https://github.com/UltraStar-Deluxe/songs> — 39 songs under Creative
+For testing, <https://github.com/UltraStar-Deluxe/songs>  39 songs under Creative
 Commons licences, audio and cover art included.
 
 For a real library, <https://usdb.animux.de> (account required) or
-<https://ultrastar-es.org>. **These distribute note charts only** — timings,
+<https://ultrastar-es.org>. **These distribute note charts only**, timings,
 pitches and lyrics, never recordings. You supply the audio, from music you own.
 See [LEGAL.md](../LEGAL.md).
 
@@ -159,8 +159,8 @@ Charts are read as UTF-8 or CP1252, whichever decodes; plenty of real files are
 the latter.
 
 Bonus notes come from the chart, so how many a song has depends on whoever wrote
-it. Creative Commons charts are sparse — 5% of notes in the demo song — while
-retail Let's Sing charts run 37–60%. A converted song feeling stingy with bonus
+it. Creative Commons charts are sparse, 5% of notes in the demo song, while
+retail Let's Sing charts run 37-60%. A converted song feeling stingy with bonus
 points is the source chart's doing, not a conversion fault.
 
 ## When something looks wrong in game
@@ -168,10 +168,10 @@ points is the source chart's doing, not a conversion fault.
 | Symptom | Look at |
 |---|---|
 | Song missing from the list | catalog entry, or `gp4` was not re-run before building |
-| Song listed but will not start | a missing file — run `check` |
+| Song listed but will not start | a missing file, run `check` |
 | Lyrics drift from the music | `#GAP` in the chart |
-| Notes far above or below the pitch bar | transposition — see `--transpose` |
+| Notes far above or below the pitch bar | transposition, see `--transpose` |
 | Words run together | syllable spacing, see [FORMATS.md](FORMATS.md#syllable-spacing) |
 | Black background | expected without a `.bk2` |
-| A song replaced by another | id collision — check the catalog for duplicates |
+| A song replaced by another | id collision, check the catalog for duplicates |
 | Only one singer's lines | the source chart has no `P1` / `P2` split |

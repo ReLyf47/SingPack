@@ -1,4 +1,4 @@
-# Let's Sing 2025 — custom DLC song pack boilerplate
+# Let's Sing 2025 custom DLC song pack boilerplate
 
 ![A karaoke setup: a TV showing scrolling lyrics with a score and a pitch bar, a
 PS4 and controller on the table, a microphone beside them, neon music notes and
@@ -8,7 +8,7 @@ Put your own songs into **Let's Sing 2025** on a jailbroken PS4, by rebuilding
 the game's own DLC with different songs in it.
 
 Karaoke charts written in the open **UltraStar** text format go in; a `.pkg` the
-console installs comes out. The game is never patched — its microphone handling,
+console installs comes out. The game is never patched. Its microphone handling,
 scoring, duet modes and UI all stay exactly as shipped. Only the song library
 changes.
 
@@ -27,7 +27,7 @@ UltraStar .txt + your audio  ──letssing.py──▶  pack folder  ──PkgT
 | | |
 |---|---|
 | **[docs/TOOLING.md](docs/TOOLING.md)** | Installing Python, FFmpeg, PkgTool, and Bink under Wine |
-| **[docs/USAGE.md](docs/USAGE.md)** | Converting songs — one at a time or a whole library |
+| **[docs/USAGE.md](docs/USAGE.md)** | Converting songs, one at a time or a whole library |
 | **[docs/PACKAGING.md](docs/PACKAGING.md)** | Turning a pack into an installable `ac.pkg` |
 | **[docs/FORMATS.md](docs/FORMATS.md)** | The reverse-engineered file formats |
 | **[LEGAL.md](LEGAL.md)** | Scope, licensing, what you need to own |
@@ -66,7 +66,7 @@ For a whole library at once:
 ./build.sh ~/my-ultrastar-songs mypack
 ```
 
-Start with <https://github.com/UltraStar-Deluxe/songs> — 39 Creative Commons
+Start with <https://github.com/UltraStar-Deluxe/songs>  39 Creative Commons
 songs with audio included, so your first pack uses nothing you cannot lawfully
 hold.
 
@@ -89,14 +89,14 @@ The largest pack built this way holds **216 songs at 2.4 GB**, of which 191 came
 from UltraStar charts and 25 are the retail French songs, kept in place.
 
 One thing remains unexplained: what the `feat` tag on a `segments` interval
-means. It is not the second voice — solo songs carry it too. The converter emits
+means. It is not the second voice: solo songs carry it too. The converter emits
 sections untagged and nothing appears to suffer. See
 [FORMATS.md](docs/FORMATS.md).
 
 ### Bugs worth knowing about
 
 Four, each found the hard way and each now guarded by a test or a check. All four
-were silent — no error, no crash, just wrong output:
+were silent, no error, no crash, just wrong output:
 
 - `ffmpeg` inherits stdin and ate a `find | while read` loop's input, dropping
   every other song in a batch. 96 of 191 converted; the rest reported "no txt"
@@ -105,7 +105,7 @@ were silent — no error, no crash, just wrong output:
   the second overwrote the first's audio, chart and cover.
 - UltraStar scores by pitch class, so charts are written in arbitrary octaves.
   88 of 191 landed outside any human range, some near MIDI 128.
-- FTP transfers truncate and `curl` still exits 0 — a 1.3 GB pull stopped at
+- FTP transfers truncate and `curl` still exits 0. A 1.3 GB pull stopped at
   654 MB reporting success.
 
 ## Layout

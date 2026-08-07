@@ -40,7 +40,7 @@ Every folder holds exactly one file per song, keyed on the same id. Ids are the
 title in PascalCase with accents and punctuation stripped: `Dernière Danse` →
 `DerniereDanse`, `C'est la Vie (MIK)` → `CEstLaVieMIK`.
 
-## Catalog — `<name>.json`
+## Catalog: `<name>.json`
 
 Plain JSON, UTF-8:
 
@@ -78,7 +78,7 @@ Observed value sets across the 25 retail French songs:
 Other packs may use values not in this list; these are what one pack happened to
 contain, not the game's full enumeration.
 
-## `.vxla` — the note chart
+## The `.vxla` note chart
 
 Plain XML. CRLF line endings, tab indentation, every timestamp in seconds with
 exactly three decimals. Apostrophes are left unescaped in attribute values.
@@ -168,8 +168,7 @@ case there is no local video to convert.
 
 ### The two charts per song
 
-`vxla/` and `vxla_feat/` are **not the same document with different contents** —
-they carry different layer sets.
+`vxla/` and `vxla_feat/` are **not the same document with different contents**. They carry different layer sets.
 
 | | `vxla/<id>.vxla` | `vxla_feat/<id>_feat.vxla` |
 |---|---|---|
@@ -179,12 +178,12 @@ they carry different layer sets.
 
 The second voice lives in the `*2` layers of the `_feat` file, not in a separate
 file. **When a song has no second voice those three layers are present and
-empty** — retail packs never duplicate the first voice into them.
+empty**. Retail packs never duplicate the first voice into them.
 
 Verified on the retail pack: `PopcornSale_feat.vxla` is 87 bytes larger than
 `PopcornSale.vxla`, the difference being exactly the dropped `practice` layer and
 three empty `*2` layers. `CEstLaVieMIK_feat.vxla` is 33 KB larger and its `*2`
-layers hold 256 notes against the first voice's 533 — so a second voice *adds*
+layers hold 256 notes against the first voice's 533, so a second voice *adds*
 material rather than splitting what the first voice sings.
 
 Layer order within a file is not significant: two retail `_feat` files list the
@@ -195,15 +194,15 @@ map onto the first voice and the `*2` layers respectively.
 
 ### What `segments` is not
 
-`segments` tiles the song into sections — 9 to 17 of them, each covering several
-lyric lines — and tags some of them `feat`. **It is not the second voice.** Solo
+`segments` tiles the song into sections, 9 to 17 of them each covering several
+lyric lines, and tags some of them `feat`. **It is not the second voice.** Solo
 songs carry `feat` sections too: `PopcornSale` has three despite empty `*2`
 layers, and every tagged section is full of notes rather than being an
 instrumental break.
 
 What earns a section that tag is unresolved. `letssing.py` emits one untagged
-section spanning the song, which is a valid shape — untagged sections are the
-majority in retail files — but it means a converted song will not reproduce
+section spanning the song, which is a valid shape, since untagged sections are the
+majority in retail files, but it means a converted song will not reproduce
 whatever behaviour the tag drives.
 
 ## `beats/<id>.json`
@@ -259,6 +258,6 @@ Unity's PS4 param file, plain XML. `CATEGORY` is `ac` for additional content and
 
 Whether the game enumerates installed DLC dynamically or matches a hardcoded list
 of entitlement labels is **not known**. This repo sidesteps it by reusing the
-existing `LS2025FRADLC0000` label rather than inventing a new one — that label is
+existing `LS2025FRADLC0000` label rather than inventing a new one, that label is
 already mounted, so it works either way. If you want a genuinely additional pack
 rather than a replacement, that question has to be answered first.
