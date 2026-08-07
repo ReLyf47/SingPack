@@ -454,16 +454,19 @@ def encode_bink(bink_exe: str, spec: str, dst: Path, bitrate: int) -> None:
     per second, and /O overwrites without prompting -- a prompt would hang a
     batch forever.
 
-    /V200+8192 selects Bink 2 with eight slices instead of the default two.
-    Measured on 250 frames: 61 seconds at the default, 14 with eight slices, for
-    output within 400 bytes of the same size. The default leaves three quarters
-    of a multicore machine idle.
+    /V200+6144 selects Bink 2 with four slices. Measured on 250 identical
+    frames with the machine quiet: 127 s at the default, 51 s with two slices,
+    32 s with four, 36 s with eight. Four wins; eight oversubscribes. Output size
+    varies by under 500 bytes across all four.
+
+    Do not pass /U. Capping the CPU count made the encoder exit in seconds
+    having written nothing at all.
 
     For reference, the retail videos run at 298 KB/s, 47 MB for a song.
     """
     cmd = [] if os.name == "nt" or not bink_exe.lower().endswith(".exe") else ["wine"]
     cmd += [bink_exe, "Bink2c", spec, windows_path(dst),
-            f"/F{VIDEO_FPS}", "/V200+8192", f"/D{bitrate}", "/O"]
+            f"/F{VIDEO_FPS}", "/V200+6144", f"/D{bitrate}", "/O"]
     run(cmd)
     if not dst.exists() or dst.read_bytes()[:3] != b"KB2":
         raise BuildError(f"Bink wrote no usable file at {dst}")

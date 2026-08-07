@@ -150,13 +150,29 @@ out running several in parallel.
 | `50000` | 11 MB |
 | still background | ~0.7 MB |
 
-`/V200+8192` asks for eight slices rather than the default two. Measured on 250
-frames: 61 seconds at the default, 14 with eight slices, output within 400 bytes
-of the same size. The default leaves three quarters of a multicore machine idle,
-which is worth knowing before blaming Wine for the wait.
+`/V200+6144` asks for four slices rather than the default. On 250 identical
+frames with the machine quiet:
 
-With that, expect five to six minutes per song. Frame extraction is not the cost:
-ffmpeg produced those 250 frames in 3.6 seconds against Bink's 14.
+| Slices | Time |
+|---|---|
+| default | 127 s |
+| `+2048` | 51 s |
+| `+6144` | **32 s** |
+| `+8192` | 36 s |
+
+Four beats eight: this encoder saturates around four cores, and asking for more
+slices than it can feed costs time. Output size varies by under 500 bytes across
+all four settings.
+
+**Do not pass `/U`.** Capping the CPU count made the encoder exit in seconds
+having written nothing.
+
+Frame extraction is not where the time goes. ffmpeg wrote those 250 PNGs in 3.6
+seconds against Bink's 32. What costs is pixels: the same 250 frames at 640x360
+encode in roughly a fifth of the time, and stage 95 MB instead of 340 MB.
+
+Timings here vary by a factor of two depending on what else the machine is doing.
+Measure on your own hardware before planning around a number.
 
 ### The revision caveat
 
