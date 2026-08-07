@@ -450,15 +450,20 @@ def encode_bink(bink_exe: str, spec: str, dst: Path, bitrate: int) -> None:
     """Compress to Bink 2 at the frame rate the game's own videos use.
 
     `radvideo64.exe` dispatches on its first argument; `Bink2c` is the
-    compressor. /V200 selects Bink 2, /F forces the output frame rate, /D caps
-    the data rate in bytes per second, and /O overwrites without prompting --
-    a prompt would hang a batch forever.
+    compressor. /F forces the output frame rate, /D caps the data rate in bytes
+    per second, and /O overwrites without prompting -- a prompt would hang a
+    batch forever.
+
+    /V200+8192 selects Bink 2 with eight slices instead of the default two.
+    Measured on 250 frames: 61 seconds at the default, 14 with eight slices, for
+    output within 400 bytes of the same size. The default leaves three quarters
+    of a multicore machine idle.
 
     For reference, the retail videos run at 298 KB/s, 47 MB for a song.
     """
     cmd = [] if os.name == "nt" or not bink_exe.lower().endswith(".exe") else ["wine"]
     cmd += [bink_exe, "Bink2c", spec, windows_path(dst),
-            f"/F{VIDEO_FPS}", "/V200", f"/D{bitrate}", "/O"]
+            f"/F{VIDEO_FPS}", "/V200+8192", f"/D{bitrate}", "/O"]
     run(cmd)
     if not dst.exists() or dst.read_bytes()[:3] != b"KB2":
         raise BuildError(f"Bink wrote no usable file at {dst}")
@@ -629,6 +634,10 @@ def cmd_add(args) -> int:
         existing_audio = songs / "audio" / f"{song_id}.ogg"
         if not existing_audio.exists():
             raise BuildError(f"--video-only needs {song_id} already in the pack")
+        bk2 = songs / "videos" / f"{song_id}.bk2"
+        if bk2.exists() and not args.replace:
+            print(f"[{song_id}] video already present, left as is")
+            return 0
         video_src = resolve_asset(tags, "VIDEO", txt, args.video)
         if video_src is None:
             print(f"[{song_id}] no source video, left as is")
@@ -639,7 +648,6 @@ def cmd_add(args) -> int:
         duration = probe_duration(existing_audio)
         print(f"[{song_id}] video")
         stage_dir = pack / "_stage" / song_id
-        bk2 = songs / "videos" / f"{song_id}.bk2"
         try:
             spec, frames = stage_frames(require_ffmpeg(), video_src, stage_dir,
                                         duration, args.video_color)

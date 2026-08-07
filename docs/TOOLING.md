@@ -150,7 +150,13 @@ out running several in parallel.
 | `50000` | 11 MB |
 | still background | ~0.7 MB |
 
-Expect roughly six minutes per song under Wine.
+`/V200+8192` asks for eight slices rather than the default two. Measured on 250
+frames: 61 seconds at the default, 14 with eight slices, output within 400 bytes
+of the same size. The default leaves three quarters of a multicore machine idle,
+which is worth knowing before blaming Wine for the wait.
+
+With that, expect five to six minutes per song. Frame extraction is not the cost:
+ffmpeg produced those 250 frames in 3.6 seconds against Bink's 14.
 
 ### The revision caveat
 
