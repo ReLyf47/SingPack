@@ -25,8 +25,10 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 from pathlib import Path
@@ -430,8 +432,8 @@ def stage_frames(ffmpeg: str, src: Path | None, stage: Path,
 
     scale = (f"scale={VIDEO_W}:{VIDEO_H}:force_original_aspect_ratio=decrease,"
              f"pad={VIDEO_W}:{VIDEO_H}:(ow-iw)/2:(oh-ih)/2,fps={VIDEO_FPS}")
-    run([ffmpeg, "-y", "-i", str(src), "-vf", scale, "-t", f"{duration:.3f}",
-         "-an", str(stage / "f%05d.png")])
+    run([ffmpeg, "-y", "-xerror", "-i", str(src), "-map", "0:V:0", "-vf", scale,
+         "-t", f"{duration:.3f}", "-an", "-pix_fmt", "rgb24", str(stage / "f%05d.png")])
     made = len(list(stage.glob("f*.png")))
     if not made:
         raise BuildError(f"ffmpeg produced no frames from {src}")
@@ -443,8 +445,10 @@ def windows_path(path: Path | str) -> str:
     if os.name == "nt":
         return str(path)
     out = subprocess.run(["winepath", "-w", str(path)], stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
-    return out.stdout.decode().strip() or str(path)
+                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=180)
+    if out.returncode or not out.stdout.strip():
+        raise BuildError("Wine could not prepare the video path. Check your desktop session and Wine setup.")
+    return out.stdout.decode().strip()
 
 
 def encode_bink(bink_exe: str, spec: str, dst: Path, bitrate: int) -> None:
@@ -467,10 +471,32 @@ def encode_bink(bink_exe: str, spec: str, dst: Path, bitrate: int) -> None:
     """
     cmd = [] if os.name == "nt" or not bink_exe.lower().endswith(".exe") else ["wine"]
     cmd += [bink_exe, "Bink2c", spec, windows_path(dst),
-            f"/F{VIDEO_FPS}", "/V200+6144", f"/D{bitrate}", "/O"]
+            f"/F{VIDEO_FPS}", "/V200+6144", f"/D{bitrate}", "/O", "/AutoClose"]
     run_watched(cmd, [dst, dst.with_suffix(".bk2.tmp")])
-    if not dst.exists() or dst.read_bytes()[:3] != b"KB2":
-        raise BuildError(f"Bink wrote no usable file at {dst}")
+    if not dst.is_file():
+        raise BuildError("Bink 2 produced no video. Check available disk space and the encoder window.")
+
+
+def write_video(ffmpeg, bink_exe, src, dst, duration, args):
+    """Publish a video only after the encoder has finalized the complete file."""
+    stage = dst.parents[2] / "_stage"
+    stage.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=stage) as folder:
+        temp = Path(folder) / "video.bk2"
+        spec, frames = stage_frames(ffmpeg, src, Path(folder), duration, args.video_color)
+        bitrate = args.video_bitrate if src else min(args.video_bitrate, 20000)
+        print(f"    {frames} frames -> Bink 2 at {bitrate // 1000} KB/s")
+        encode_bink(bink_exe, spec, temp, bitrate)
+        with temp.open("rb") as stream:
+            header = stream.read(36)
+        size = temp.stat().st_size
+        if (len(header) < 36 or not header.startswith(b"KB2")
+                or struct.unpack_from("<II", header, 4) != (size - 8, frames)
+                or struct.unpack_from("<IIII", header, 20) != (VIDEO_W, VIDEO_H, VIDEO_FPS, 1)):
+            raise BuildError("Bink 2 output is incomplete or has the wrong frame count, resolution or frame rate.")
+        dst.parent.mkdir(exist_ok=True)
+        temp.replace(dst)
+        print(f"    {size / 1e6:.1f} MB")
 
 
 def run_watched(cmd: list[str], outputs: list[Path], stall: int = 180,
@@ -493,7 +519,12 @@ def run_watched(cmd: list[str], outputs: list[Path], stall: int = 180,
     last_growth = time.monotonic()
     while proc.poll() is None:
         time.sleep(poll)
-        size = max((p.stat().st_size for p in outputs if p.exists()), default=0)
+        size = 0
+        for path in outputs:
+            try:
+                size = max(size, path.stat().st_size)
+            except FileNotFoundError:
+                pass
         if size > largest:
             largest, last_growth = size, time.monotonic()
         elif time.monotonic() - last_growth > stall:
@@ -681,14 +712,7 @@ def cmd_add(args) -> int:
             raise BuildError("--video-only needs --bink-exe")
         duration = probe_duration(existing_audio)
         print(f"[{song_id}] video")
-        stage_dir = pack / "_stage" / song_id
-        try:
-            spec, frames = stage_frames(require_ffmpeg(), video_src, stage_dir,
-                                        duration, args.video_color)
-            encode_bink(bink_exe, spec, bk2, args.video_bitrate)
-            print(f"    {frames} frames, {bk2.stat().st_size / 1e6:.1f} MB")
-        finally:
-            shutil.rmtree(stage_dir, ignore_errors=True)
+        write_video(require_ffmpeg(), bink_exe, video_src, bk2, duration, args)
         return 0
 
     ffmpeg = require_ffmpeg()
@@ -701,64 +725,62 @@ def cmd_add(args) -> int:
 
     duration = probe_duration(audio_src)
     song_end = song_length(song, tags, clock, duration)
-    songs = pack / "Songs"
     duet = is_duet(song)
 
     print(f"[{song_id}] {tags['ARTIST']} - {title}  ({duration:.1f}s)"
           + ("  duet" if duet else ""))
 
-    print("  audio")
-    encode_audio(ffmpeg, audio_src, songs / "audio" / f"{song_id}.ogg")
+    # A failed conversion must not publish an orphaned video or overwrite a working song.
+    stage = pack / "_stage"
+    stage.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=stage) as folder:
+        songs = Path(folder) / "Songs"
+        for sub in SUBDIRS:
+            (songs / sub).mkdir(parents=True)
 
-    preview_start = (args.preview_start if args.preview_start is not None
-                     else min(clock(song["notes"][0]["start"]),
-                              max(duration - PREVIEW_SECONDS, 0.0)))
-    print(f"  preview (from {preview_start:.1f}s)")
-    encode_preview(ffmpeg, audio_src,
-                   songs / "audio_preview" / f"{song_id}_preview.ogg", preview_start)
+        bink_exe = args.bink_exe or shutil.which("radvideo64.exe")
+        if args.no_video:
+            print("  video: skipped")
+        elif not bink_exe:
+            print("  video: skipped, no --bink-exe given")
+        else:
+            print("  video" + ("" if video_src else f"  (solid {args.video_color})"))
+            write_video(ffmpeg, bink_exe, video_src, songs / "videos" / f"{song_id}.bk2",
+                        duration, args)
 
-    print("  cover")
-    cover_dst = songs / "covers" / f"{song_id}.png"
-    if cover_src:
-        encode_cover(ffmpeg, cover_src, cover_dst)
-    else:
-        run([ffmpeg, "-y", "-f", "lavfi",
-             "-i", f"color=c={args.video_color}:s={COVER_SIZE}x{COVER_SIZE}",
-             "-frames:v", "1", "-pix_fmt", "rgb24", str(cover_dst)])
-        print("    no #COVER, wrote a solid placeholder")
+        print("  audio")
+        encode_audio(ffmpeg, audio_src, songs / "audio" / f"{song_id}.ogg")
 
-    print("  vxla" + ("  (P2 -> the *2 layers of _feat)" if duet
-                      else "  (_feat second-voice layers left empty)"))
-    write_charts(songs, song_id, song, clock, song_end, tags, args)
+        preview_start = (args.preview_start if args.preview_start is not None
+                         else min(clock(song["notes"][0]["start"]),
+                                  max(duration - PREVIEW_SECONDS, 0.0)))
+        print(f"  preview (from {preview_start:.1f}s)")
+        encode_preview(ffmpeg, audio_src,
+                       songs / "audio_preview" / f"{song_id}_preview.ogg", preview_start)
 
-    print("  beats")
-    beats = build_beats(song_id, parse_number(tags["BPM"]), duration)
-    (songs / "beats" / f"{song_id}.json").write_text(
-        json.dumps(beats, indent=1, ensure_ascii=False), encoding="utf-8")
+        print("  cover")
+        cover_dst = songs / "covers" / f"{song_id}.png"
+        if cover_src:
+            encode_cover(ffmpeg, cover_src, cover_dst)
+        else:
+            run([ffmpeg, "-y", "-f", "lavfi",
+                 "-i", f"color=c={args.video_color}:s={COVER_SIZE}x{COVER_SIZE}",
+                 "-frames:v", "1", "-pix_fmt", "rgb24", str(cover_dst)])
+            print("    no #COVER, wrote a solid placeholder")
 
-    if args.no_video:
-        print("  video: skipped")
-        return finish(pack, song_id, tags, title, args)
+        print("  vxla" + ("  (P2 -> the *2 layers of _feat)" if duet
+                          else "  (_feat second-voice layers left empty)"))
+        write_charts(songs, song_id, song, clock, song_end, tags, args)
 
-    bink_exe = args.bink_exe or shutil.which("radvideo64.exe")
-    if not bink_exe:
-        print("  video: skipped, no --bink-exe given")
-        return finish(pack, song_id, tags, title, args)
+        print("  beats")
+        beats = build_beats(song_id, parse_number(tags["BPM"]), duration)
+        (songs / "beats" / f"{song_id}.json").write_text(
+            json.dumps(beats, indent=1, ensure_ascii=False), encoding="utf-8")
 
-    print("  video" + ("" if video_src else f"  (solid {args.video_color})"))
-    # A still background needs no bandwidth; capping it keeps a song near 1 MB.
-    bitrate = args.video_bitrate if video_src else min(args.video_bitrate, 20000)
-    stage_dir = pack / "_stage" / song_id
-    bk2 = songs / "videos" / f"{song_id}.bk2"
-    try:
-        spec, frames = stage_frames(ffmpeg, video_src, stage_dir, duration,
-                                    args.video_color)
-        print(f"    {frames} frames -> Bink 2 at {bitrate // 1000} KB/s")
-        encode_bink(bink_exe, spec, bk2, bitrate)
-        print(f"    {bk2.stat().st_size / 1e6:.1f} MB")
-    finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
-
+        for path in songs.glob("*/*"):
+            dest = pack / "Songs" / path.relative_to(songs)
+            dest.parent.mkdir(exist_ok=True)
+            path.replace(dest)
     return finish(pack, song_id, tags, title, args)
 
 

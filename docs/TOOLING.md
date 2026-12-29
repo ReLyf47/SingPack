@@ -74,18 +74,16 @@ normally on a black background, confirmed on hardware, and weighs roughly 5 MB
 against 55 MB with video, so skipping it is the sensible default for a library.
 See `--no-video` in [USAGE.md](USAGE.md#background-video).
 
-RAD publishes players for every platform but **no encoder**. The encoder lives
-inside the Windows RAD Video Tools GUI:
+Download the Windows installer from [RAD Video Tools](https://www.radgametools.com/bnkdown.htm).
+For a private build, the staging script checks the pinned installer and
+extracts `radvideo64.exe` with 7-Zip.
 
 ```bash
-curl -O https://www.radgametools.com/down/Bink/RADTools.7z
-7zz x -pRAD RADTools.7z          # password is RAD, published on their page
-7zz x -oinstaller radtools.exe   # unpack the NSIS installer
+bash scripts/video.sh windows
 ```
 
-The archive is AES-encrypted with the password `RAD`, printed on
-<https://www.radgametools.com/bnkdown.htm>. It defeats antivirus scanners, not
-users. Inside the installer you want `radvideo64.exe`.
+Find the encoder under `build/tools/windows/`. See [desktop builds](DESKTOP.md)
+for Linux runtime staging and private builds.
 
 ### Running it on macOS or Linux
 

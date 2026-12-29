@@ -84,7 +84,7 @@ leak() {
 leak '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' '' "email address"
 leak '/(Users|home)/[A-Za-z0-9._-]+' '' "home directory path"
 leak '(192\.168|10\.[0-9]+|172\.(1[6-9]|2[0-9]|3[01]))\.[0-9]+\.[0-9]+' '' "private IP"
-leak 'github\.com/[A-Za-z0-9._-]+' 'maxton|UltraStar-Deluxe' "unexpected github link"
+leak 'github\.com/[A-Za-z0-9._-]+' 'maxton|UltraStar-Deluxe|/(anomalyco|gfx-rs|k2-fsa)$' "unexpected github link"
 
 echo
 if [ "$fail" -eq 0 ]; then

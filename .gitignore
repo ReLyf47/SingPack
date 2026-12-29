@@ -1,5 +1,6 @@
 # Song packs: media only, never commit copyrighted audio or video
 mypack/
+packs/
 extracted/
 *.pkg
 *.bk2
@@ -10,3 +11,5 @@ _stage/
 __pycache__/
 *.pyc
 .DS_Store
+build/
+dist/

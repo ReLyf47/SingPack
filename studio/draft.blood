@@ -1,0 +1,38 @@
+namespace singpack
+
+fn draft(s: State, mut v: ui.View<Msg>) {
+    let count = s.lines.len()
+    if count == 0 { return }
+    let page = std.num.min(s.page, (count - 1) / 20)
+    let first = page * 20
+    let end = std.num.min(first + 20, count)
+
+    file(mut v, "reference", "Reference chart (.txt, optional)", s.form.reference)
+    if s.form.reference != "" {
+        label(mut v, "match", "Notes match when pitch is identical and both ends are within 50 ms. Lyrics are ignored.")
+    }
+    v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        if s.form.reference != "" { btn(mut v, "compare", "Compare notes", .Do("compare"), false) }
+        btn(mut v, "retry", "Edit inputs", .Retry, false)
+        v.space()
+        btn(mut v, "save", "Save chart & continue", .Do("save-chart"), true)
+    }
+    label(mut v, "guide", "Check the start, length, pitch and words of each note. Keep the #MP3 filename unchanged.")
+    v.row("pages", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        label(mut v, "range", "Lines ${first + 1}–${end} of ${count}")
+        v.space()
+        if page > 0 { btn(mut v, "back", "Previous", .Page(page - 1), false) }
+        if end < count { btn(mut v, "next", "Next", .Page(page + 1), false) }
+    }
+    let spec = field_style(mut v)
+    for i in first..end {
+        v.row_ix(i, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.col("number", ui.Box { w: .Fixed(42.0) }) { mut v =>
+                label(mut v, "index", "${i + 1}")
+            }
+            v.field("line", "Line ${i + 1}", s.lines[i], spec) { move text => .Line(i, move text) }
+            btn(mut v, "insert", "Insert below", .Insert(i), false)
+            if count > 1 { btn(mut v, "remove", "Remove", .Remove(i), false) }
+        }
+    }
+}

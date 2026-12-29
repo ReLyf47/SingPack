@@ -32,9 +32,6 @@ each package's filesystem in the clear while the software runs, and the files
 were read from that mount. No encryption was broken, no protection measure was
 circumvented, no code was decompiled.
 
-The one password that appears in the documentation, `RAD` for the RAD Video
-Tools archive, is published by its vendor on their own public download page.
-
 In the European Union, observing and studying a program to determine the ideas
 and principles behind it is expressly permitted (Directive 2009/24/EC, art. 5(3);
 in France, Code de la propriété intellectuelle art. L122-6-1 III), as is

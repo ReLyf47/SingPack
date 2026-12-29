@@ -1,0 +1,276 @@
+namespace singpack
+
+@derive(std.Json) struct Config {
+    home: str = "", recent: Vec<str> = [], ffmpeg: bool = false, bink: bool = false
+    autochart: bool = false, pkg: bool = false
+}
+
+@derive(std.Json) struct Song {
+    id: str, title: str, artist: str, genre: str = "", difficulty: str = ""
+    coopfriendly: str = "", video: bool = false
+}
+@derive(std.Json) struct Entry { name: str, path: str, folder: bool }
+@derive(std.Json) struct Note {
+    start: u64, end: u64, pitch: i64, text: str, player: u64, line: u64, bonus: bool
+}
+@derive(std.Json) struct Form {
+    pack: str = "", location: str = "", kind: str = "", path: str = ""
+    chart: str = "", audio: str = "", video: str = "", cover: str = "", id: str = ""
+    genre: str = "Pop", theme: str = "Love", gender: str = "Both", difficulty: str = "Medium"
+    start: str = "", transpose: str = "", coop: bool = false, bonus: bool = true
+    artist: str = "", title: str = "", online: bool = true
+    videos: bool = true, isolate: bool = true, lyrics: str = "", text: str = "", reference: str = ""
+}
+@derive(std.Json) struct Request { seq: u64, action: str, form: Form }
+@derive(std.Json) struct Reply {
+    lyrics: str = "", notes: Vec<Note> = [], frames: u64 = 0
+    error: str = "", status: str = "", path: str = "", parent: str = ""
+    entries: Vec<Entry> = [], recent: Vec<str> = [], songs: Vec<Song> = [], name: str = ""
+    title: str = "", artist: str = "", id: str = "", coop: bool = false
+    audio: str = "", cover: str = "", video: str = "", chart: str = ""
+    lines: Vec<str> = [], charts: Vec<str> = [], skipped: Vec<str> = []
+    summary: str = "", warnings: Vec<str> = [], issues: Vec<str> = [], duration: u64 = 0
+}
+
+enum Msg {
+    Go(str), Edit(str, str), Toggle(str), Do(str), Recent(u64), Browse(str), Choose(u64)
+    Up, Home, Select, Cancel, Page(u64), Play(u64), Tick(u64), Poll, Retry
+    Line(u64, str), Insert(u64), Remove(u64)
+}
+
+struct State {
+    config: Config, form: Form = Form {}, screen: str = "Workspace"
+    busy: str = "", seq: u64 = 0, status: str = "", error: str = ""
+    name: str = "", songs: Vec<Song> = [], search: str = "", title: str = ""
+    picking: str = "", parent: str = "", entries: Vec<Entry> = [], page: u64 = 0
+    lines: Vec<str> = [], charts: Vec<str> = [], skipped: Vec<str> = []
+    issues: Vec<str> = [], warnings: Vec<str> = [], summary: str = "", output: str = ""
+    host: u64, image: ui.ImageId = ui.ImageId.none(), frame: u64 = 0, frames: u64 = 0
+    started: u64 = 0, duration: u64 = 0, elapsed: u64 = 0, notes: Vec<Note> = []
+    playing: bool = false, batch: u64 = 0
+}
+
+fn edit(mut s: State, key: str, move value: str) {
+    match key {
+        "location" => s.form.location = move value
+        "path" => s.form.path = move value
+        "id" => s.form.id = move value
+        "chart" => s.form.chart = move value
+        "audio" => s.form.audio = move value
+        "cover" => s.form.cover = move value
+        "video" => s.form.video = move value
+        "reference" => s.form.reference = move value
+        "artist" => s.form.artist = move value
+        "title" => s.form.title = move value
+        "lyrics" => s.form.lyrics = move value
+        "start" => s.form.start = move value
+        "transpose" => s.form.transpose = move value
+        "genre" => s.form.genre = move value
+        "gender" => s.form.gender = move value
+        "difficulty" => s.form.difficulty = move value
+        "theme" => s.form.theme = move value
+        "search" => { s.search = std.text.lower(value); s.page = 0 }
+        _ => {}
+    }
+}
+
+fn send(mut s: State, action: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Stdio } {
+    s.seq += 1
+    s.error = ""
+    s.busy = action.clone()
+    let req = Request { seq: s.seq, action: action.clone(), form: s.form.clone() }
+    if action == "save-chart" || action == "compare" {
+        req.form.text = std.text.join(s.lines, "\n")
+        req.form.text.push("\n")
+    }
+    let wire = std.json.encode(req)
+    wire.push("\n")
+    try {
+        std.sys.Stdio.write_out(wire)?
+        cmds.after(std.time.millis(if action == "play" { 15 } else { 60 }), .Poll)
+    } catch {
+        _ => { s.busy = ""; s.error = "Cannot contact the conversion worker." }
+    }
+}
+
+fn receive(mut s: State, move r: Reply, mut cmds: ui.Cmds<Msg>) needs { std.sys.Stdio } {
+    let op = s.busy.clone()
+    s.busy = ""
+    if op == "batch" {
+        if !r.error.is_empty() { s.issues.push("${s.form.chart} · ${r.error}") }
+        s.batch += 1
+        if s.batch < s.charts.len() {
+            s.form.chart = s.charts[s.batch].clone()
+            send(mut s, "batch", mut cmds)
+        } else {
+            send(mut s, "refresh", mut cmds)
+        }
+        return
+    }
+    if !r.error.is_empty() { s.error = move r.error; return }
+    s.status = move r.status
+    match op {
+        "create" | "pack" | "add" | "refresh" => {
+            s.form.pack = move r.path
+            s.name = move r.name
+            s.songs = move r.songs
+            s.page = 0
+            s.search = ""
+            s.screen = "Songs"
+            if op == "create" || op == "pack" { s.config.recent = move r.recent }
+            if op == "add" { s.status = "Song added. Project.gp4 updated." }
+            if op == "refresh" {
+                s.screen = "Import results"
+                s.status = "${s.batch - s.issues.len()} imported · ${s.issues.len()} failed · ${s.skipped.len()} folders skipped"
+            }
+        }
+        "clear" => s.config.recent.clear()
+        "browse" => { s.form.path = move r.path; s.parent = move r.parent; s.entries = move r.entries; s.page = 0 }
+        "inspect" | "save-chart" => {
+            if op == "save-chart" { s.form.chart = move r.chart; s.status = "Draft saved beside the audio." }
+            s.title = "${r.artist}   /   ${r.title}"
+            s.form.id = move r.id
+            s.form.audio = move r.audio
+            s.form.cover = move r.cover
+            s.form.video = move r.video
+            s.form.coop = r.coop
+            s.screen = "Review song"
+            s.warnings = move r.warnings
+        }
+        "lyrics" => s.form.lyrics = move r.lyrics
+        "autochart" => { s.lines = move r.lines; s.page = 0; s.screen = "Edit draft" }
+        "library" => { s.charts = move r.charts; s.skipped = move r.skipped; s.screen = "Review library" }
+        "check" => {
+            s.screen = "Check & build"
+            s.issues = move r.issues
+            s.warnings = move r.warnings
+            s.summary = move r.summary
+        }
+        "build" => { s.output = move r.path; s.screen = "Package ready" }
+        "play" => {
+            s.screen = "Song preview"
+            s.started = std.perf.now_ns()
+            s.elapsed = 0
+            s.duration = r.duration
+            s.notes = move r.notes
+            s.frames = r.frames
+            s.frame = 0
+            s.playing = true
+            cmds.send(.Tick(s.seq))
+        }
+        "stop" => s.playing = false
+        _ => {}
+    }
+}
+
+fn navigate(mut s: State, move page: str) {
+    s.status = ""
+    s.error = ""
+    s.page = 0
+    s.picking = ""
+    s.search = ""
+    s.form = Form { pack: s.form.pack.clone(), videos: s.config.bink, online: s.form.online }
+    if page == "New pack" { s.form.location = std.path.join(s.config.home, "packs") }
+    s.screen = move page
+}
+
+fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    if !s.busy.is_empty() && !(msg is .Poll) { return move cmds }
+    let home = msg is .Home
+    match move msg {
+        .Go(page) => {
+            if s.playing { send(mut s, "stop", mut cmds) }
+            if page == "Songs" && s.screen == "Song preview" {
+                s.screen = "Songs"
+                s.status = ""
+                s.error = ""
+            } else { navigate(mut s, move page) }
+        }
+        .Retry => { s.screen = "Auto chart"; s.status = ""; s.page = 0 }
+        .Recent(i) => { s.form.location = s.config.recent[i].clone(); send(mut s, "pack", mut cmds) }
+        .Edit(key, val) => edit(mut s, key, move val)
+        .Line(i, val) => { if i < s.lines.len() { s.status = ""; s.lines[i] = move val } }
+        .Insert(i) => { s.status = ""; s.lines.insert(i+1, "") ?? (); s.page = (i+1) / 20 }
+        .Remove(i) => { s.status = ""; let _ = s.lines.remove(i) ?? "" }
+        .Page(n) => s.page = n
+        .Toggle(key) => {
+            match key {
+                "bonus" => s.form.bonus = !s.form.bonus
+                "coop" => s.form.coop = !s.form.coop
+                "online" => s.form.online = !s.form.online
+                "isolate" => s.form.isolate = !s.form.isolate
+                "videos" => s.form.videos = !s.form.videos
+                _ => {}
+            }
+        }
+        .Browse(key) => {
+            s.form.kind = match key {
+                "location" => "folder"
+                "reference" => "chart"
+                _ => key.clone()
+            }
+            s.picking = move key
+            s.form.path = if s.form.chart.is_empty() { s.config.home.clone() }
+                          else { std.path.parent(s.form.chart) ?? s.config.home.clone() }
+            send(mut s, "browse", mut cmds)
+        }
+        .Up | .Home => {
+            s.form.path = if home { s.config.home.clone() } else { s.parent.clone() }
+            send(mut s, "browse", mut cmds)
+        }
+        .Choose(i) => {
+            let path = s.entries[i].path.clone()
+            if s.entries[i].folder { s.form.path = move path; send(mut s, "browse", mut cmds) }
+            else {
+                let key = s.picking.clone()
+                s.picking = ""
+                s.page = 0
+                edit(mut s, key, move path)
+            }
+        }
+        .Select => { s.form.location = s.form.path.clone(); s.picking = ""; s.page = 0 }
+        .Cancel => { s.picking = ""; s.page = 0; s.error = "" }
+        .Play(i) => {
+            s.form.id = s.songs[i].id.clone()
+            s.title = "${s.songs[i].artist}   /   ${s.songs[i].title}"
+            send(mut s, "play", mut cmds)
+        }
+        .Do(op) => {
+            if s.playing { s.playing = false }
+            if op == "batch" {
+                if s.charts.is_empty() { return move cmds }
+                s.issues.clear()
+                s.batch = 0
+                s.form.chart = s.charts[0].clone()
+            }
+            send(mut s, op, mut cmds)
+        }
+        .Poll => {
+            let raw = std.sys.Fs.read_text("reply-${s.seq}.json") ?? ""
+            if raw.is_empty() { cmds.after(std.time.millis(if s.busy == "play" { 20 } else { 100 }), .Poll) }
+            else {
+                let r = std.json.decode<Reply>(raw) ?? Reply { error: "Could not read the conversion result." }
+                receive(mut s, move r, mut cmds)
+            }
+        }
+        .Tick(n) => { if n == s.seq && s.playing { tick(mut s, mut cmds) } }
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let json = std.sys.Fs.read_text("start.json") ?? "{}"
+        let config = std.json.decode<Config>(json) ?? Config {}
+        let window = ui.Window.open(1060.0, 740.0, "SingPack", .Dark, .Standard {})
+        if !window.is_open() { return 2u8 }
+        defer window.close()
+        let state = State { host: window.host_handle(), config: move config }
+        let scene = ui.Scene.new<Msg>(1060.0, 740.0)
+        window.run_with(mut scene, mut state, 16u64, draw) { mut s, move msg, move cmds =>
+            update(mut s, move msg, move cmds)
+        }
+        window.release_image(state.image)
+        0u8
+    }
+}
