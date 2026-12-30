@@ -33,6 +33,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import xml.etree.ElementTree as ET
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -345,6 +346,110 @@ def build_vxla(song: dict, clock, song_end: float, language: str,
     return "".join(parts)
 
 
+def shift_vxla_file(src: Path, dst: Path, offset_sec: float, duration: float) -> int:
+    """Shift a .vxla chart's timed layers by offset_sec seconds while preserving format."""
+    try:
+        root = ET.parse(src).getroot()
+    except (OSError, ET.ParseError) as exc:
+        raise BuildError(f"Cannot read chart {src.name}: {exc}") from exc
+
+    layers = list(root.findall("./IntervalLayer"))
+    if not layers:
+        raise BuildError(f"Chart {src.name} contains no layers.")
+
+    timed_names = {"lyrics", "notes_full", "lyrics2", "notes2_full"}
+    page_names = {"pages", "pages2"}
+
+    shifted: dict[str, list[tuple[float, float, str]]] = {}
+    had_primary_notes = False
+    max_note_end = 0.0
+    old_end = 0.0
+
+    for layer in layers:
+        name = layer.attrib.get("name", "")
+        intervals = list(layer.findall("./Interval"))
+        for iv in intervals:
+            try:
+                old_end = max(old_end, float(iv.attrib["t2"]))
+            except (KeyError, ValueError):
+                pass
+        if name not in timed_names:
+            continue
+        if name == "notes_full" and intervals:
+            had_primary_notes = True
+        out: list[tuple[float, float, str]] = []
+        for iv in intervals:
+            try:
+                t1 = round(max(0.0, float(iv.attrib["t1"]) + offset_sec), 3)
+                t2 = round(min(duration, float(iv.attrib["t2"]) + offset_sec), 3)
+            except (KeyError, ValueError) as exc:
+                raise BuildError(f"Invalid interval in {src.name}: {exc}") from exc
+            if t2 > t1:
+                out.append((t1, t2, iv.attrib.get("value", "")))
+                if t2 > max_note_end:
+                    max_note_end = t2
+        shifted[name] = out
+
+    if had_primary_notes and not shifted.get("notes_full"):
+        raise BuildError("Timing offset moves all notes outside the song duration.")
+
+    if old_end <= 0.0:
+        old_end = duration
+    if max_note_end > old_end:
+        song_end = round(min(duration, max(max_note_end, max_note_end + 1.0)), 3)
+    else:
+        song_end = round(min(duration, max(old_end, max_note_end)), 3)
+    if song_end <= 0.0:
+        song_end = round(duration, 3)
+
+    parts = ['<?xml version="1.0" encoding="UTF-8"?>\r\n\r\n',
+             '<AnnotationFile version="3.0">\r\n']
+    for layer in layers:
+        name = layer.attrib.get("name", "")
+        intervals = list(layer.findall("./Interval"))
+        if name in timed_names:
+            items = shifted.get(name, [])
+        elif name in page_names:
+            if not intervals:
+                items = []
+            else:
+                bounds = [0.0]
+                raw_bounds = []
+                for iv in intervals:
+                    try:
+                        orig_t1 = float(iv.attrib["t1"])
+                    except (KeyError, ValueError):
+                        continue
+                    if orig_t1 > 0.001:
+                        raw_bounds.append(round(orig_t1 + offset_sec, 3))
+                for b in sorted(raw_bounds):
+                    if b > bounds[-1] + 0.001 and b < song_end - 0.001:
+                        bounds.append(b)
+                bounds.append(song_end)
+                items = [(bounds[i], bounds[i + 1], "")
+                         for i in range(len(bounds) - 1)
+                         if bounds[i + 1] > bounds[i]]
+        else:
+            items = []
+            for iv in intervals:
+                try:
+                    t1 = round(max(0.0, float(iv.attrib["t1"])), 3)
+                    t2 = round(min(duration, float(iv.attrib["t2"])), 3)
+                except (KeyError, ValueError):
+                    continue
+                if t2 > t1:
+                    items.append((t1, t2, iv.attrib.get("value", "")))
+            if items and items[-1][1] < song_end:
+                t1, _t2, val = items[-1]
+                items[-1] = (t1, song_end, val)
+        parts.append(interval_layer(name, items))
+
+    parts.append("</AnnotationFile>\r\n")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes("".join(parts).encode("utf-8"))
+    return len(shifted.get("notes_full", [])) + len(shifted.get("notes2_full", []))
+
+
 # ------------------------------------------------------------------ beats
 
 
@@ -630,13 +735,17 @@ def stitch_bink2(chunk_paths: list[Path], dst: Path) -> int:
     return total_frames
 
 
-def encode_native(ffmpeg, src, dst, duration, color, bitrate, progress=None):
+def encode_native(ffmpeg, src, dst, duration, color, bitrate, progress=None,
+                  *, safe=False, salvage=False):
     frames = max(1, round(duration * VIDEO_FPS))
     scale = (f"fps={VIDEO_FPS},scale={VIDEO_W}:{VIDEO_H}:force_original_aspect_ratio=decrease:"
              f"out_range=full,pad={VIDEO_W}:{VIDEO_H}:(ow-iw)/2:(oh-ih)/2")
-    cpus = os.cpu_count() or 1
+    # Single linear pass with retail-standard 4 slices (flags_b2=18) avoids
+    # seek/Open-GOP corruption, VFR drift and chunk-boundary jumps while still
+    # saturating slice threads across CPU cores.
+    mv4 = "1" if safe else "0"
     enc_flags = ["-pix_fmt", "yuv420p", "-color_range", "pc", "-c:v", "bink2video",
-                 "-flags_b2", "19", "-mv4", "0", "-search", "12",
+                 "-flags_b2", "18", "-mv4", mv4, "-search", "16",
                  "-b:v", str(bitrate * 8), "-f", "bink2"]
     started = time.monotonic()
 
@@ -644,108 +753,42 @@ def encode_native(ffmpeg, src, dst, duration, color, bitrate, progress=None):
     effective_dur = min(duration, src_dur) if src_dur and src_dur > 0 else duration
     target_frames = max(1, min(frames, round(effective_dur * VIDEO_FPS)))
 
-    if src is None or not src_dur or target_frames <= 250 or cpus < 4:
-        source = (["-i", str(src)] if src else
-                  ["-f", "lavfi", "-i", f"color=c={color}:s={VIDEO_W}x{VIDEO_H}:r={VIDEO_FPS}"])
-        cmd = [ffmpeg, "-y", "-xerror", "-v", "error", "-progress", "pipe:1", *source,
-               "-map", "0:V:0", "-vf", scale, "-frames:v", str(frames), "-an",
-               "-threads", "0", *enc_flags, str(dst)]
+    if src is None:
+        source = ["-f", "lavfi", "-i", f"color=c={color}:s={VIDEO_W}x{VIDEO_H}:r={VIDEO_FPS}"]
+    else:
+        source = []
+        if salvage:
+            source.extend(["-err_detect", "ignore_err"])
+        if Path(src).suffix.lower() == ".bk2":
+            source.extend(["-f", "bink"])
+        source.extend(["-i", str(src)])
 
-        def on_prog(done, _t):
-            if not progress:
-                return
-            elapsed = max(0.01, time.monotonic() - started)
-            fps = done / elapsed
-            eta = max(0.0, (frames - done) / max(0.1, fps))
-            progress(min(0.99, done / frames), "Encoding Bink 2 video",
-                     f"{done} / {frames} frames · {fps:.1f} fps · ~{eta:.0f}s left")
+    strict = [] if salvage else ["-xerror"]
+    cmd = [ffmpeg, "-y", *strict, "-v", "error", "-progress", "pipe:1", *source,
+           "-map", "0:V:0", "-vf", scale, "-frames:v", str(frames), "-an",
+           "-threads", "0", *enc_flags, str(dst)]
 
-        code, saw_end, last_frame, err = _run_ffmpeg_progress(cmd, on_prog)
-        if code != 0 or not saw_end or not 0 < last_frame <= frames:
-            raise BuildError("FFmpeg did not finish encoding Bink 2 video."
-                             + (f"\n{err[-1000:]}" if err else ""))
-        if progress:
-            progress(1.0, "Encoding Bink 2 video", f"{last_frame} / {last_frame} frames")
-        return last_frame
+    stage_label = "Re-encoding Bink 2 video" if safe else "Encoding Bink 2 video"
 
-    workers = min(max(2, cpus // 2), 8)
-    threads_per_worker = min(8, max(2, cpus // workers))
-    chunk_frames = max(125, int(math.ceil(target_frames / (workers * 2) / 125.0)) * 125)
-    jobs = []
-    pos = 0
-    while pos < target_frames:
-        nf = min(chunk_frames, target_frames - pos)
-        jobs.append((len(jobs), pos, nf, dst.with_name(f"chunk_{len(jobs):03d}.bk2")))
-        pos += nf
-
-    lock = threading.Lock()
-    done_per_chunk = [0] * len(jobs)
-
-    def encode_chunk(item):
-        idx, start_frame, nf, chunk_dst = item
-        start_sec = start_frame / VIDEO_FPS
-        if start_frame == 0:
-            seek = ["-i", str(src)]
-        else:
-            coarse = max(0.0, start_sec - 3.0)
-            fine = start_sec - coarse
-            seek = ["-ss", f"{coarse:.3f}", "-i", str(src), "-ss", f"{fine:.3f}"]
-        cmd = [ffmpeg, "-y", "-xerror", "-v", "error", "-progress", "pipe:1", *seek,
-               "-map", "0:V:0", "-vf", scale, "-frames:v", str(nf), "-an",
-               "-threads", str(threads_per_worker), *enc_flags, str(chunk_dst)]
-
-        def on_prog(done, _t):
-            with lock:
-                done_per_chunk[idx] = min(nf, done)
-                if progress:
-                    total_done = sum(done_per_chunk)
-                    elapsed = max(0.01, time.monotonic() - started)
-                    fps = total_done / elapsed
-                    eta = max(0.0, (target_frames - total_done) / max(0.1, fps))
-                    progress(min(0.96, total_done / target_frames), "Encoding Bink 2 video",
-                             f"{total_done} / {target_frames} frames · {fps:.1f} fps · ~{eta:.0f}s left · {workers} workers")
-
-        code, saw_end, last_frame, err = _run_ffmpeg_progress(cmd, on_prog)
-        if code != 0 or not saw_end or last_frame > nf:
-            # A final tail chunk past EOF may produce zero frames on some demuxers.
-            if idx == len(jobs) - 1 and last_frame == 0 and chunk_dst.stat().st_size == 0 if chunk_dst.exists() else False:
-                chunk_dst.unlink(missing_ok=True)
-                return idx, None, 0
-            raise BuildError(f"FFmpeg chunk {idx + 1}/{len(jobs)} failed."
-                             + (f"\n{err[-1000:]}" if err else ""))
-        if last_frame == 0:
-            chunk_dst.unlink(missing_ok=True)
-            return idx, None, 0
-        with lock:
-            done_per_chunk[idx] = last_frame
-        return idx, chunk_dst, last_frame
+    def on_prog(done, _t):
+        if not progress:
+            return
+        elapsed = max(0.01, time.monotonic() - started)
+        fps = done / elapsed
+        rem = max(0, target_frames - done)
+        eta = max(0.0, rem / max(0.1, fps))
+        progress(min(0.99, done / max(1, target_frames)), stage_label,
+                 f"{done} / {target_frames} frames · {fps:.1f} fps · ~{eta:.0f}s left")
 
     if progress:
-        progress(0.0, "Encoding Bink 2 video", f"0 / {target_frames} frames · {workers} workers")
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        results = sorted(pool.map(encode_chunk, jobs), key=lambda r: r[0])
-
-    valid_chunks = []
-    saw_empty = False
-    for _idx, path, count in results:
-        if path is None or count == 0:
-            saw_empty = True
-            continue
-        if saw_empty:
-            raise BuildError("Bink 2 chunk encoding skipped a middle segment.")
-        valid_chunks.append(path)
-    if not valid_chunks:
-        raise BuildError("FFmpeg did not finish encoding Bink 2 video.")
+        progress(0.0, stage_label, f"0 / {target_frames} frames")
+    code, saw_end, last_frame, err = _run_ffmpeg_progress(cmd, on_prog)
+    if code != 0 or not saw_end or not 0 < last_frame <= frames:
+        raise BuildError("FFmpeg did not finish encoding Bink 2 video."
+                         + (f"\n{err[-1000:]}" if err else ""))
     if progress:
-        progress(0.97, "Stitching Bink 2 video", f"{len(valid_chunks)} segments")
-    total_written = stitch_bink2(valid_chunks, dst)
-    for path in valid_chunks:
-        path.unlink(missing_ok=True)
-    if not 0 < total_written <= frames:
-        raise BuildError("Combined Bink 2 frame count out of range.")
-    if progress:
-        progress(1.0, "Encoding Bink 2 video", f"{total_written} frames")
-    return total_written
+        progress(1.0, stage_label, f"{last_frame} / {last_frame} frames")
+    return last_frame
 
 
 def stage_frames(ffmpeg: str, src: Path | None, stage: Path,
@@ -821,7 +864,7 @@ def encode_bink(bink_exe: str, spec: str, dst: Path, bitrate: int) -> None:
 
 
 def write_video(ffmpeg, bink_exe, src, dst, duration, color=VIDEO_COLOR, bitrate=VIDEO_BITRATE,
-                progress=None):
+                progress=None, *, safe=False, salvage=False):
     """Publish a video only after the encoder has finalized the complete file."""
     stage = dst.parents[2] / "_stage"
     stage.mkdir(exist_ok=True)
@@ -832,7 +875,8 @@ def write_video(ffmpeg, bink_exe, src, dst, duration, color=VIDEO_COLOR, bitrate
         if bitrate <= 0:
             raise BuildError("Video bitrate must be positive.")
         if Path(bink_exe).stem.lower() == "ffmpeg":
-            frames = encode_native(bink_exe, src, temp, duration, color, bitrate, progress=progress)
+            frames = encode_native(bink_exe, src, temp, duration, color, bitrate,
+                                   progress=progress, safe=safe, salvage=salvage)
         else:
             spec, frames = stage_frames(ffmpeg, src, Path(folder), duration, color)
             encode_bink(bink_exe, spec, temp, bitrate)

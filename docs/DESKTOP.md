@@ -78,7 +78,14 @@ files. Source files outside the pack stay intact. Both actions refresh
 **Preview** plays the full packaged Ogg from the beginning. It reads the VXLA
 chart and shows both singers, held syllables and bonus notes. **In-game preview
 start** only controls the separate song menu clip of up to 30 seconds.
-Use **Stop**, **Replay** or **Back to songs** to control playback. Scoring and
+Use **Stop**, **Replay** or **Back to songs** to control playback. While
+previewing, you can also adjust **Lyrics timing** live (`-1s`, `-0.25s`,
+`-0.05s`, `+0.05s`, `+0.25s`, `+1s`, plus **Reset**) to fast-forward lagging
+lyrics or delay early lyrics and click **Save timing** to update the packaged
+VXLA charts and `Project.gp4` without re-encoding media. To repair a glitched or
+out-of-sync background video directly from preview, use **Re-encode video…** to
+encode from a local source file or **Re-encode current .bk2** to re-encode the
+packaged video in place using clean single-pass 4-slice Bink 2. Scoring and
 the game's final presentation still require testing on the console.
 
 Select a VP9 or H.264 MP4 in **Review song**. SingPack encodes the picture

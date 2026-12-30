@@ -82,7 +82,7 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             text(mut v, "active", "CURRENT PACK", 11.0, 0x949bb6, true)
             text(mut v, "name", s.name, 16.0, 0xf7f6ff, true)
             v.spacer("gap", .Fill, .Fixed(5.0))
-            let managing = s.screen == "Songs" || s.screen == "Edit song" || s.screen == "Delete song" || (s.screen == "Lyrics & timing draft" && s.editing_draft)
+            let managing = s.screen == "Songs" || s.screen == "Song preview" || s.screen == "Edit song" || s.screen == "Delete song" || (s.screen == "Lyrics & timing draft" && s.editing_draft)
             links(mut v, "songs", "Songs  ·  ${s.songs.len()}", managing, .Go("Songs"))
             let adding = s.screen == "Add song" || (s.screen == "Lyrics & timing draft" && !s.editing_draft) || s.screen == "Review library" || s.screen == "Import results"
             links(mut v, "add", "Add song", adding, .Go("Add song"))

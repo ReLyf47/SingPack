@@ -31,13 +31,23 @@ def freeze():
         with zipfile.ZipFile(runtime) as archive:
             archive.extractall(members=[m for m in archive.namelist() if m.startswith("tools/")])
     site = Path("tools/Lib/site-packages")
-    subprocess.run([
-        sys.executable, "-m", "pip", "install", "--target", str(site), "--upgrade",
-        "--platform", "win_amd64", "--python-version", "3.12", "--only-binary=:all:",
-        "--no-compile", "pyinstaller==6.22.3", "pefile==2023.2.7", "pywin32-ctypes==0.2.3",
-        "numpy==2.2.6", "sherpa-onnx==2.0.4", "sen-romanizer==0.1.0", "uroman==1.3.1.1", "regex==2025.11.3",
-        "yt-dlp==2026.12.12"
-    ], check=True)
+    required_pkgs = (
+        "pyinstaller==6.22.3", "pefile==2023.2.7", "pywin32-ctypes==0.2.3",
+        "numpy==2.2.6", "sherpa-onnx==2.0.4", "sen-romanizer==0.1.0",
+        "uroman==1.3.1.1", "regex==2025.11.3", "yt-dlp==2026.12.12",
+    )
+    installed = {p.name.lower() for p in site.glob("*.dist-info")} if site.is_dir() else set()
+    needed = {f"{pkg.split('==')[0].replace('-', '_')}-{pkg.split('==')[1]}.dist-info".lower()
+              for pkg in required_pkgs}
+    if not needed.issubset(installed):
+        wheels = Path("wheels")
+        offline = (["--no-index", "--find-links", str(wheels)]
+                   if wheels.is_dir() and any(wheels.glob("*.whl")) else [])
+        subprocess.run([
+            sys.executable, "-m", "pip", "install", "--target", str(site), "--upgrade",
+            "--platform", "win_amd64", "--python-version", "3.12", "--only-binary=:all:",
+            "--no-compile", *offline, *required_pkgs
+        ], check=True)
     subprocess.run(["magick", "-background", "none", "-density", "512", "../../studio/logo.svg",
                     "-define", "icon:auto-resize=256,128,64,48,32,16", "SingPack.ico"], check=True)
     os.environ.update(WINEPREFIX=str(WORK / "wine"), WINEDEBUG="-all", OPENBLAS_NUM_THREADS="1",
@@ -49,7 +59,7 @@ def freeze():
 def installer():
     wix = ET.fromstring("""
     <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-      <Product Id="*" Name="SingPack" Manufacturer="SingPack" Version="1.2.0" Language="1033"
+      <Product Id="*" Name="SingPack" Manufacturer="SingPack" Version="1.3.0" Language="1033"
                UpgradeCode="C48CBACB-B7A1-4370-A726-5F270456B022">
         <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"/>
         <Media Id="1" Cabinet="SingPack.cab" EmbedCab="yes"/>

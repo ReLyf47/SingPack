@@ -577,6 +577,160 @@ def save_song_chart(pack: Path, catalog: dict, data: dict, progress=None) -> Non
         progress(1.0, "Chart updated", song_id)
 
 
+def shift_song_timing(pack: Path, catalog: dict, data: dict, progress=None) -> dict:
+    """Atomically shift a packaged song's VXLA lyric/note timing and refresh Project.gp4."""
+    song_id = data["id"]
+    try:
+        offset_ms = int(data.get("offset_ms", 0))
+    except (TypeError, ValueError):
+        raise ValueError("Enter a valid timing offset in milliseconds.") from None
+    if offset_ms == 0:
+        raise ValueError("Choose a non-zero timing offset before saving.")
+    _song, audio = _pack_song_audio(pack, catalog["songs"], song_id)
+    duration = core.probe_duration(audio)
+    duration_ms = round(1000 * duration)
+    if duration_ms <= 0:
+        raise core.BuildError("The song contains no audio.")
+    if abs(offset_ms) >= duration_ms:
+        raise ValueError("Timing offset exceeds the song duration.")
+
+    vxla = pack / "Songs/vxla" / f"{song_id}.vxla"
+    vxla_feat = pack / "Songs/vxla_feat" / f"{song_id}_feat.vxla"
+    stage = pack / "_stage"
+    if any(p.resolve() != p or not p.resolve().is_relative_to(pack) for p in (vxla, vxla_feat, stage)):
+        raise ValueError("Chart files and staging must be inside this pack.")
+    targets = [p for p in (vxla, vxla_feat) if p.is_file()]
+    if not targets:
+        raise ValueError("This song has no packaged chart files to adjust.")
+
+    catalog_file = core.catalog_path(pack)
+    modified = catalog_file.stat().st_mtime_ns
+    stage.mkdir(exist_ok=True)
+
+    with tempfile.TemporaryDirectory(dir=stage) as folder:
+        work = Path(folder)
+        if progress:
+            progress(0.25, "Shifting chart timing", song_id)
+        changes = {}
+        offset_sec = offset_ms / 1000.0
+        for target in targets:
+            staged = work / target.name
+            core.shift_vxla_file(target, staged, offset_sec, duration)
+            changes[target] = staged
+
+        if core.catalog_path(pack) != catalog_file or catalog_file.stat().st_mtime_ns != modified:
+            raise ValueError("The pack changed during conversion. Reopen it before saving.")
+        project = pack / "Project.gp4"
+        changes[project] = shutil.copy2(project, work / project.name) if project.is_file() else None
+        backup = Path(tempfile.mkdtemp(dir=stage))
+        try:
+            with contextlib.ExitStack() as undo:
+                for i, (path, replacement) in enumerate(changes.items()):
+                    if path.exists():
+                        if not path.is_file():
+                            raise ValueError(f"Expected a file at {path}.")
+                        saved = path.replace(backup / f"{i}-{path.name}")
+                        undo.callback(saved.replace, path)
+                    else:
+                        undo.callback(path.unlink, missing_ok=True)
+                    if replacement:
+                        path.parent.mkdir(exist_ok=True)
+                        replacement.replace(path)
+                if progress:
+                    progress(0.80, "Updating Project.gp4", song_id)
+                run("gp4", pack)
+                undo.pop_all()
+        finally:
+            shutil.rmtree(backup, ignore_errors=True)
+
+    if progress:
+        progress(1.0, "Lyrics timing saved", song_id)
+    result = preview.describe(pack, song_id, duration_ms)
+    result["duration"] = duration_ms
+    sign = "+" if offset_ms > 0 else "-"
+    direction = "delayed" if offset_ms > 0 else "earlier"
+    result["status"] = f"Lyrics timing saved ({sign}{abs(offset_ms) / 1000:.2f}s {direction}). Project.gp4 updated."
+    return result
+
+
+def reencode_song_video(pack: Path, catalog: dict, data: dict, progress=None) -> dict:
+    """Re-encode a packaged song's Bink 2 video cleanly in safe single-pass mode."""
+    song_id = data["id"]
+    _song, audio = _pack_song_audio(pack, catalog["songs"], song_id)
+    if not BINK:
+        raise ValueError("Bink 2 is unavailable. Use the bundled FFmpeg.")
+
+    video_dst = pack / "Songs/videos" / f"{song_id}.bk2"
+    stage = pack / "_stage"
+    if any(p.resolve() != p or not p.resolve().is_relative_to(pack) for p in (video_dst, stage)):
+        raise ValueError("Video file and staging must be inside this pack.")
+
+    raw_video = str(data.get("video") or "").strip()
+    if raw_video:
+        source = Path(raw_video).expanduser().resolve()
+        if not source.is_file() or source.is_relative_to(pack):
+            raise ValueError("Choose a local video file outside the pack.")
+        salvage = False
+        mode_label = "from video file"
+    else:
+        if not video_dst.is_file():
+            raise ValueError("This song has no packaged video yet. Choose Re-encode video… to pick a file.")
+        source = video_dst
+        salvage = True
+        mode_label = "in place"
+
+    catalog_file = core.catalog_path(pack)
+    modified = catalog_file.stat().st_mtime_ns
+    duration = core.probe_duration(audio)
+    stage.mkdir(exist_ok=True)
+
+    with tempfile.TemporaryDirectory(dir=stage) as folder:
+        work = Path(folder)
+        staged_video = work / "Songs/videos/video.bk2"
+        staged_video.parent.mkdir(parents=True)
+        core.write_video(
+            BINK, BINK, source, staged_video, duration,
+            progress=(lambda v, st, det="": progress(0.92 * v, st, det)) if progress else None,
+            safe=True, salvage=salvage,
+        )
+        if core.catalog_path(pack) != catalog_file or catalog_file.stat().st_mtime_ns != modified:
+            raise ValueError("The pack changed during conversion. Reopen it before saving.")
+        project = pack / "Project.gp4"
+        changes = {
+            video_dst: staged_video,
+            project: shutil.copy2(project, work / project.name) if project.is_file() else None,
+        }
+        backup = Path(tempfile.mkdtemp(dir=stage))
+        try:
+            with contextlib.ExitStack() as undo:
+                for i, (path, replacement) in enumerate(changes.items()):
+                    if path.exists():
+                        if not path.is_file():
+                            raise ValueError(f"Expected a file at {path}.")
+                        saved = path.replace(backup / f"{i}-{path.name}")
+                        undo.callback(saved.replace, path)
+                    else:
+                        undo.callback(path.unlink, missing_ok=True)
+                    if replacement:
+                        path.parent.mkdir(exist_ok=True)
+                        replacement.replace(path)
+                if progress:
+                    progress(0.96, "Updating Project.gp4", song_id)
+                run("gp4", pack)
+                undo.pop_all()
+        finally:
+            shutil.rmtree(backup, ignore_errors=True)
+
+    if progress:
+        progress(1.0, "Video re-encoded", song_id)
+    return {
+        "path": str(pack),
+        "name": pack.name,
+        "songs": catalog["songs"],
+        "status": f"Video re-encoded {mode_label} (safe single-pass). Project.gp4 updated.",
+    }
+
+
 def change_song(pack, catalog, data, *, delete, progress=None):
     song_id = data["id"]
     matches = [s for s in catalog["songs"] if s["id"].casefold() == song_id.casefold()]
@@ -702,7 +856,8 @@ def dispatch(action, data, *, session=None, progress=None):
         return path.read_bytes()
     if action in ("song-lyrics", "rescan-both", "rescan-vocals", "resync-lyrics"):
         return rescan_or_resync_song(pack, songs, action, data, progress=progress)
-    if action in ("gp4", "add", "commit-draft", "batch-all", "edit", "delete", "save-song-chart", "build"):
+    if action in ("gp4", "add", "commit-draft", "batch-all", "edit", "delete",
+                  "save-song-chart", "shift-lyrics", "reencode-video", "build"):
         if any(p.is_symlink() for p in pack.rglob("*")):
             raise ValueError("Remove symbolic links from the pack before writing to it.")
         if action == "add":
@@ -714,6 +869,10 @@ def dispatch(action, data, *, session=None, progress=None):
         if action == "save-song-chart":
             save_song_chart(pack, catalog, data, progress=progress)
             return {"path": str(pack), "name": pack.name, "songs": songs}
+        if action == "shift-lyrics":
+            return shift_song_timing(pack, catalog, data, progress=progress)
+        if action == "reencode-video":
+            return reencode_song_video(pack, catalog, data, progress=progress)
         if action in ("edit", "delete"):
             change_song(pack, catalog, data, delete=action == "delete", progress=progress)
             return {"path": str(pack), "name": pack.name, "songs": songs}
@@ -807,7 +966,8 @@ def desktop(action, data, *, session=None, progress=None):
         pack["issues"] = outcome["issues"]
         pack["batch"] = outcome["batch"]
         return pack
-    if action in ("pack", "create", "add", "commit-draft", "refresh", "edit", "delete", "save-song-chart"):
+    if action in ("pack", "create", "add", "commit-draft", "refresh", "edit", "delete",
+                  "save-song-chart", "reencode-video"):
         pack = dispatch("pack" if action in ("add", "commit-draft", "refresh") else action, data, progress=progress)
         for song_entry in pack["songs"]:
             video = Path(pack["path"]) / "Songs/videos" / (song_entry["id"] + ".bk2")

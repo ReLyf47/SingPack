@@ -212,6 +212,141 @@ class StudioWorkflowTests(unittest.TestCase):
         self.assertTrue(doc.findall("./IntervalLayer[@name='notes_full']/Interval"))
         self.assertNotIn("Fresh", vxla_nl)
 
+    def test_shift_lyrics_delay_fast_forward_and_bounds(self):
+        import xml.etree.ElementTree as ET
+        audio = self._make_tone("CI - Sync Duet.wav", 10)
+        draft = (
+            "#TITLE:Sync Duet\n#ARTIST:CI\n#MP3:CI - Sync Duet.wav\n#BPM:120\n#GAP:1000\n"
+            "P1\n"
+            ": 0 8 0 Hel\n: 8 8 2 ~\n* 16 8 4 lo\n"
+            "- 28\n"
+            ": 32 8 5 World\n"
+            "P2\n"
+            ": 8 8 7 Echo\n"
+            "E\n"
+        )
+        form = {
+            "pack": str(self.pack), "audio": str(audio), "video": "", "cover": "",
+            "id": "SyncDuet", "text": draft, "genre": "Pop", "difficulty": "Easy",
+            "gender": "Both", "theme": "Love", "start": "0", "transpose": "",
+            "coop": True, "bonus": True, "no_lyrics": False,
+        }
+        studio.desktop("commit-draft", form)
+        packed_audio = self.pack / "Songs/audio/SyncDuet.ogg"
+        orig_audio = packed_audio.read_bytes()
+
+        import preview
+        orig = preview.describe(self.pack, "SyncDuet", 10000)["notes"]
+        self.assertTrue(any(n["player"] == 2 for n in orig))
+
+        # 1) Delay lyrics by +750 ms.
+        delayed = studio.desktop("shift-lyrics", {"pack": str(self.pack), "id": "SyncDuet", "offset_ms": 750})
+        self.assertIn("+0.75s delayed", delayed["status"])
+        self.assertEqual([n["start"] for n in delayed["notes"]], [n["start"] + 750 for n in orig])
+        self.assertEqual([n["end"] for n in delayed["notes"]], [n["end"] + 750 for n in orig])
+        self.assertEqual([n["lyric_end"] for n in delayed["notes"]], [n["lyric_end"] + 750 for n in orig])
+        self.assertEqual([n["text"] for n in delayed["notes"]], [n["text"] for n in orig])
+        self.assertEqual([n["line"] for n in delayed["notes"]], [n["line"] for n in orig])
+        self.assertEqual(packed_audio.read_bytes(), orig_audio)
+        self.assertFalse(studio.dispatch("check", {"pack": str(self.pack)})["issues"])
+
+        # Both solo and feat VXLA files must be shifted and keep CRLF formatting.
+        raw_solo = (self.pack / "Songs/vxla/SyncDuet.vxla").read_bytes()
+        raw_feat = (self.pack / "Songs/vxla_feat/SyncDuet_feat.vxla").read_bytes()
+        self.assertIn(b"\r\n", raw_solo)
+        self.assertIn(b"\r\n", raw_feat)
+        solo_doc = ET.fromstring(raw_solo.decode("utf-8"))
+        solo_first = solo_doc.find("./IntervalLayer[@name='notes_full']/Interval")
+        self.assertAlmostEqual(float(solo_first.attrib["t1"]), 1.750, places=3)
+        feat_doc = ET.fromstring(raw_feat.decode("utf-8"))
+        p2_first = feat_doc.find("./IntervalLayer[@name='notes2_full']/Interval")
+        self.assertAlmostEqual(float(p2_first.attrib["t1"]), 2.750, places=3)
+
+        # 2) Fast-forward by -750 ms returns to exact original timestamps.
+        restored = studio.desktop("shift-lyrics", {"pack": str(self.pack), "id": "SyncDuet", "offset_ms": -750})
+        self.assertIn("-0.75s earlier", restored["status"])
+        self.assertEqual([n["start"] for n in restored["notes"]], [n["start"] for n in orig])
+        self.assertEqual([n["end"] for n in restored["notes"]], [n["end"] for n in orig])
+        self.assertEqual([n["lyric_end"] for n in restored["notes"]], [n["lyric_end"] for n in orig])
+
+        # 3) Fast-forward past start clips/drops early notes cleanly while preserving later notes.
+        clipped = studio.desktop("shift-lyrics", {"pack": str(self.pack), "id": "SyncDuet", "offset_ms": -1500})
+        self.assertTrue(clipped["notes"])
+        self.assertTrue(all(n["start"] >= 0 for n in clipped["notes"]))
+        self.assertTrue(any(n["text"].strip() == "World" for n in clipped["notes"]))
+
+        # 4) Reject zero offset, duration-exceeding offset, and offset dropping all notes without mutating charts.
+        before_bytes = (self.pack / "Songs/vxla/SyncDuet.vxla").read_bytes()
+        with self.assertRaises(ValueError):
+            studio.desktop("shift-lyrics", {"pack": str(self.pack), "id": "SyncDuet", "offset_ms": 0})
+        with self.assertRaises(ValueError):
+            studio.desktop("shift-lyrics", {"pack": str(self.pack), "id": "SyncDuet", "offset_ms": 10000})
+        with self.assertRaises(core.BuildError):
+            studio.desktop("shift-lyrics", {"pack": str(self.pack), "id": "SyncDuet", "offset_ms": -5000})
+        self.assertEqual((self.pack / "Songs/vxla/SyncDuet.vxla").read_bytes(), before_bytes)
+
+    def test_reencode_video_from_file_and_in_place_safe_single_pass(self):
+        import struct
+        audio = self._make_tone("CI - Video Fix.wav", 6)
+        draft = "#TITLE:Video Fix\n#ARTIST:CI\n#MP3:CI - Video Fix.wav\n#BPM:120\n#GAP:0\n: 0 8 0 Hello\nE\n"
+        form = {
+            "pack": str(self.pack), "audio": str(audio), "video": "", "cover": "",
+            "id": "VideoFix", "text": draft, "genre": "Pop", "difficulty": "Easy",
+            "gender": "Both", "theme": "Love", "start": "0", "transpose": "",
+            "coop": False, "bonus": True, "no_lyrics": False,
+        }
+        studio.desktop("commit-draft", form)
+        packed_audio = (self.pack / "Songs/audio/VideoFix.ogg").read_bytes()
+        packed_vxla = (self.pack / "Songs/vxla/VideoFix.vxla").read_bytes()
+
+        # In-place re-encode fails clearly when song has no video yet.
+        with self.assertRaises(ValueError):
+            studio.desktop("reencode-video", {"pack": str(self.pack), "id": "VideoFix", "video": ""})
+
+        # Create a real source video (or PNG fallback if system ffmpeg absent).
+        sys_ff = Path("/usr/bin/ffmpeg")
+        if sys_ff.is_file():
+            src_vid = self.root / "source.mp4"
+            core.run([str(sys_ff), "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=6",
+                      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(src_vid)])
+        else:
+            src_vid = self.root / "source.png"
+            core.run([self.ffmpeg, "-y", "-f", "lavfi", "-i", "color=s=320x240", "-frames:v", "1", str(src_vid)])
+
+        # 1) Re-encode from external source video file.
+        events = []
+        res1 = studio.desktop(
+            "reencode-video",
+            {"pack": str(self.pack), "id": "VideoFix", "video": str(src_vid)},
+            progress=lambda v, st="", det="", indeterminate=False: events.append((v, st, det)),
+        )
+        self.assertTrue(res1["songs"][0]["video"])
+        self.assertIn("from video file", res1["status"])
+        self.assertEqual(events[-1][0], 1.0)
+        bk2 = self.pack / "Songs/videos/VideoFix.bk2"
+        self.assertTrue(bk2.is_file())
+        hdr = bk2.read_bytes()[:48]
+        self.assertEqual(hdr[:4], b"KB2j")
+        vflags = struct.unpack_from("<I", hdr, 36)[0]
+        self.assertEqual(vflags, 18)  # retail-standard 4 slices
+        core.run([self.ffmpeg, "-v", "error", "-xerror", "-f", "bink", "-i", str(bk2),
+                  "-c:v", "rawvideo", "-f", "null", "-"])
+        self.assertIn("Songs/videos/VideoFix.bk2", (self.pack / "Project.gp4").read_text(encoding="utf-8"))
+        self.assertEqual((self.pack / "Songs/audio/VideoFix.ogg").read_bytes(), packed_audio)
+        self.assertEqual((self.pack / "Songs/vxla/VideoFix.vxla").read_bytes(), packed_vxla)
+        self.assertFalse(studio.dispatch("check", {"pack": str(self.pack)})["issues"])
+
+        # 2) Re-encode current packaged .bk2 in place.
+        res2 = studio.desktop("reencode-video", {"pack": str(self.pack), "id": "VideoFix", "video": ""})
+        self.assertTrue(res2["songs"][0]["video"])
+        self.assertIn("in place", res2["status"])
+        hdr2 = bk2.read_bytes()[:48]
+        self.assertEqual(hdr2[:4], b"KB2j")
+        self.assertEqual(struct.unpack_from("<I", hdr2, 36)[0], 18)
+        core.run([self.ffmpeg, "-v", "error", "-xerror", "-f", "bink", "-i", str(bk2),
+                  "-c:v", "rawvideo", "-f", "null", "-"])
+        self.assertFalse(studio.dispatch("check", {"pack": str(self.pack)})["issues"])
+
 
 if __name__ == "__main__":
     unittest.main()

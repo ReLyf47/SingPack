@@ -18,51 +18,90 @@ fn tick(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.WindowHost 
     if s.playing { cmds.after(std.time.millis(32), .Tick(s.seq)) }
 }
 
-fn lane(s: State, mut v: ui.View<Msg>, voice: u64) {
+fn format_offset(ms: i64) -> str {
+    let neg = ms < 0i64
+    let abs = if neg { 0i64 - ms } else { ms }
+    let sec = abs / 1000i64
+    let centi = (abs % 1000i64) / 10i64
+    let frac = if centi < 10i64 { "0$centi" } else { "$centi" }
+    if ms == 0i64 { "0.00s" }
+    else if neg { "-$sec.${frac}s" }
+    else { "+$sec.${frac}s" }
+}
+
+fn small_btn(mut v: ui.View<Msg>, key: str, value: str, move msg: Msg, primary: bool) {
+    let st = v.style(ui.Style {
+        radius: 7.0, pad: ui.Insets.xy(11.0, 6.0), font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(rgb(if primary { 0x16142a } else { 0xf0f0f8 }))
+        bg: .Some(rgb(if primary { 0xb7a1ff } else { 0x292c3d }))
+        hover_bg: .Some(rgb(if primary { 0xcab9ff } else { 0x383b52 }))
+        pressed_bg: .Some(rgb(if primary { 0xa28af2 } else { 0x494e67 }))
+    })
+    v.button_box(key, value, .Hug, .Fixed(34.0), st, move msg)
+}
+
+fn lane(s: State, mut v: ui.View<Msg>, voice: u64, duet: bool) {
     let color = if voice == 1 { 0x70f4cdu32 } else { 0xd4adffu32 }
+    let el = s.elapsed.to_i64()
+    let dur = s.duration.to_i64()
+    let off = s.lyric_offset
     let line = 0u64
     for n in s.notes {
         if n.player == voice {
+            let le = std.num.min(dur, n.lyric_end.to_i64() + off)
+            if le <= 0i64 { continue }
             line = n.line
-            if n.lyric_end > s.elapsed { break }
+            if le > el { break }
         }
     }
+    let ch = if duet { 84.0 } else { 98.0 }
+    let step = if duet { 17.0 } else { 20.5 }
+    let mid = ch * 0.5
+    let cw = 548.0
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x070719, 0.66)), radius: 8.0 })
-    v.col("lane$voice", ui.Box { gap: 6.0, style: shade }) { mut v =>
-        v.canvas("pitch", ui.Size { w: 720.0, h: 112.0 }) { mut c, time =>
+    v.col("lane$voice", ui.Box { gap: 4.0, style: shade }) { mut v =>
+        v.canvas("pitch", ui.Size { w: cw, h: ch }) { mut c, time =>
             for i in 0..5u64 {
-                let y = 8.0 + i.to_f32() * 24.0
-                c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(720.0, y),
+                let y = 8.0 + i.to_f32() * step
+                c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(cw, y),
                     ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xffffff, 0.18) })
             }
             for n in s.notes {
-                if n.start > s.elapsed + 5000 { break }
-                if n.player != voice || n.end + 1000 < s.elapsed { continue }
-                let x = std.num.max(0.0, 120.0 + (n.start.to_f32() - s.elapsed.to_f32()) * 0.12)
-                let end = std.num.min(720.0, 120.0 + (n.end.to_f32() - s.elapsed.to_f32()) * 0.12)
-                let y = std.num.max(6.0, std.num.min(106.0, 56.0 - (n.pitch.to_f32() - 60.0) * 4.0))
-                let active = n.start <= s.elapsed && n.end > s.elapsed
+                let ns = n.start.to_i64() + off
+                if ns > el + 5000i64 { break }
+                let ne = std.num.min(dur, n.end.to_i64() + off)
+                if n.player != voice || ne <= 0i64 || ne + 1000i64 < el { continue }
+                let cs = std.num.max(0i64, ns)
+                if ne <= cs { continue }
+                let x = std.num.max(0.0, 92.0 + (cs - el).to_f32() * 0.095)
+                let end = std.num.min(cw, 92.0 + (ne - el).to_f32() * 0.095)
+                let y = std.num.max(6.0, std.num.min(ch - 6.0, mid - (n.pitch.to_f32() - 60.0) * 3.2))
+                let active = cs <= el && ne > el
                 let ink = if n.bonus { 0xffcf60u32 } else { color }
                 c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(std.num.max(x + 1.0, end - 2.0), y),
-                    ui.canvas.StrokeStyle { width: if active { 10.0 } else { 7.0 }, ink: ui.Color.from_rgb(ink, if active { 1.0 } else { 0.72 }) })
+                    ui.canvas.StrokeStyle { width: if active { 8.5 } else { 6.0 }, ink: ui.Color.from_rgb(ink, if active { 1.0 } else { 0.72 }) })
             }
-            c.line(ui.canvas.Pt.new(120.0, 0.0), ui.canvas.Pt.new(120.0, 112.0),
+            c.line(ui.canvas.Pt.new(92.0, 0.0), ui.canvas.Pt.new(92.0, ch),
                 ui.canvas.StrokeStyle { width: 2.0, ink: rgb(0xffffff) })
         }
-        v.row("words", ui.Box { h: .Fixed(40.0), align: .Center }) { mut v =>
+        v.row("words", ui.Box { h: .Fixed(if duet { 32.0 } else { 36.0 }), align: .Center }) { mut v =>
             let before = ""
             let current = ""
             let after = ""
             for n in s.notes {
                 if n.player == voice && n.line == line {
-                    if n.lyric_end <= s.elapsed { before.push(n.text) }
-                    else if n.start <= s.elapsed { current.push(n.text) }
+                    let ns = std.num.max(0i64, n.start.to_i64() + off)
+                    let le = std.num.min(dur, n.lyric_end.to_i64() + off)
+                    if le <= ns { continue }
+                    if le <= el { before.push(n.text) }
+                    else if ns <= el { current.push(n.text) }
                     else { after.push(n.text) }
                 }
             }
-            let base = ui.Font.sized(24.0, ui.FACE_SEMIBOLD)
+            let max_font = if duet { 19.0 } else { 21.0 }
+            let base = ui.Font.sized(max_font, ui.FACE_SEMIBOLD)
             let width = v.measure_text("$before$current$after", base)
-            let size = if width > 696.0 { std.num.max(13.0, 24.0 * 696.0 / width) } else { 24.0 }
+            let size = if width > 524.0 { std.num.max(12.0, max_font * 524.0 / width) } else { max_font }
             let font = ui.Font.sized(size, ui.FACE_SEMIBOLD)
             v.space()
             v.text("done", before, v.style(ui.Style { color: .Some(rgb(color)), font }))
@@ -75,29 +114,83 @@ fn lane(s: State, mut v: ui.View<Msg>, voice: u64) {
 
 fn player(s: State, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Go("Songs"))
-    text(mut v, "track", s.title, 19.0, 0xf5f5ff, true)
-    let size = ui.Size { w: 768.0, h: 432.0 }
+    text(mut v, "track", s.title, 18.0, 0xf5f5ff, true)
+    let size = ui.Size { w: 576.0, h: 324.0 }
+    let panel_w = 768.0
     let black = v.style(ui.Style { bg: .Some(rgb(0x000000)) })
     v.stack("stage", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: black }) { mut v =>
         if s.frame > 0 { v.image("video", size, s.image) }
         let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x080919, 0.56)) })
-        v.col("score", ui.Box { w: .Fill, h: .Fill, style: shade, pad: ui.Insets.all(24.0), gap: 14.0 }) { mut v =>
+        v.col("score", ui.Box { w: .Fill, h: .Fill, style: shade, pad: ui.Insets.xy(14.0, 10.0), gap: 8.0 }) { mut v =>
             let duet = false
             for n in s.notes { if n.player == 2 { duet = true; break } }
             v.space()
-            lane(s, mut v, 1)
-            if duet { lane(s, mut v, 2) }
+            lane(s, mut v, 1, duet)
+            if duet { lane(s, mut v, 2, duet) }
             v.space()
             if s.duration > 0 {
                 let bar = v.style(ui.Style { bg: .Some(rgb(0xbda3ff)), radius: 2.0 })
-                v.rect("progress", ui.Box { w: .Fixed(720.0 * s.elapsed.to_f32() / s.duration.to_f32()), h: .Fixed(4.0), style: bar })
+                v.rect("progress", ui.Box { w: .Fixed(548.0 * s.elapsed.to_f32() / s.duration.to_f32()), h: .Fixed(4.0), style: bar })
             }
         }
     }
-    v.row("controls", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+    v.row("controls", ui.Box { w: .Fixed(panel_w), gap: 10.0, align: .Center }) { mut v =>
         if s.playing { btn(mut v, "stop", "Stop", .Do("stop"), true) }
         else { btn(mut v, "play", "Replay", .Do("play"), true) }
         btn(mut v, "back", "Back to songs", .Go("Songs"), false)
         label(mut v, "timer", "${s.elapsed / 1000}s  /  ${(s.duration + 500) / 1000}s     ·     Gold bars mark bonus notes")
+    }
+    let card = v.style(ui.Style {
+        pad: ui.Insets.xy(14.0, 10.0), bg: .Some(rgb(0x1c1f2e))
+        radius: 10.0, border_w: 1.0, border: .Some(rgb(0x2a2e42))
+    })
+    let head_st = v.style(ui.Style { color: .Some(rgb(0xe4d8ff)), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+    let hint_st = v.style(ui.Style { color: .Some(rgb(0xa9afc3)), font: ui.Font.sized(12.5, 0u8) })
+    if !s.notes.is_empty() {
+        v.col("timing-card", ui.Box { w: .Fixed(panel_w), gap: 8.0, style: card }) { mut v =>
+            let off_text = format_offset(s.lyric_offset)
+            let tag = if s.lyric_offset > 0i64 { "$off_text  ·  delayed" }
+                      else if s.lyric_offset < 0i64 { "$off_text  ·  earlier" }
+                      else { "0.00s  ·  original" }
+            v.row("timing-head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                v.text("lbl", "Lyrics timing", head_st)
+                v.text("hint", "+ delays early lyrics · − fast-forwards lagging lyrics (live)", hint_st)
+                v.space()
+                ui.kit.badge(mut v, "offset-badge", tag, if s.lyric_offset == 0i64 { .Neutral } else { .Warn }, .Dark)
+            }
+            v.row("timing-btns", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                small_btn(mut v, "ff-1000", "-1s", .ShiftLyrics(-1000i64), false)
+                small_btn(mut v, "ff-250", "-0.25s", .ShiftLyrics(-250i64), false)
+                small_btn(mut v, "ff-50", "-0.05s", .ShiftLyrics(-50i64), false)
+                small_btn(mut v, "dl-50", "+0.05s", .ShiftLyrics(50i64), false)
+                small_btn(mut v, "dl-250", "+0.25s", .ShiftLyrics(250i64), false)
+                small_btn(mut v, "dl-1000", "+1s", .ShiftLyrics(1000i64), false)
+                v.space()
+                if s.lyric_offset != 0i64 {
+                    small_btn(mut v, "reset-timing", "Reset", .ResetLyrics, false)
+                    small_btn(mut v, "save-timing", "Save timing", .Do("shift-lyrics"), true)
+                }
+            }
+        }
+    }
+    v.col("video-card", ui.Box { w: .Fixed(panel_w), gap: 6.0, style: card }) { mut v =>
+        v.row("video-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.col("video-info", ui.Box { gap: 2.0 }) { mut v =>
+                text(mut v, "lbl", "Background video", 14.0, 0xe4d8ff, true)
+                label(mut v, "desc", if s.has_video {
+                    "Safe single-pass 4-slice Bink 2 re-encode."
+                } else {
+                    "No video yet. Pick a local video to encode cleanly."
+                })
+            }
+            if s.config.bink {
+                small_btn(mut v, "reencode-file", "Re-encode video…", .Browse("preview-video"), false)
+                if s.has_video {
+                    small_btn(mut v, "reencode-current", "Re-encode current .bk2", .Do("reencode-video"), false)
+                }
+            } else {
+                label(mut v, "no-bink", "Bink 2 unavailable")
+            }
+        }
     }
 }

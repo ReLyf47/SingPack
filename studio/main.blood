@@ -39,6 +39,7 @@ extern service WindowControls {
     romanize: bool = false, extra_sources: bool = true, credit: Credit = Credit {}
     year: str = "", timeless: bool = false, remove_video: bool = false, auto_cover: bool = false
     videos: bool = true, isolate: bool = true, lyrics: str = "", text: str = "", reference: str = ""
+    offset_ms: i64 = 0
 }
 @derive(std.Json) struct Request { seq: u64, action: str, form: Form }
 @derive(std.Json) struct Reply {
@@ -59,6 +60,7 @@ enum Msg {
     Go(str), Edit(str, str), Toggle(str), Do(str), Recent(u64), Browse(str), Choose(u64)
     Up, Home, Select, Cancel, Page(u64), Play(u64), Tick(u64), Poll, Retry
     Line(u64, str), Insert(u64), Remove(u64), Manage(u64, str), EditTab(str), LocalAudio(u64), CopyLink(u64), Download(u64)
+    ShiftLyrics(i64), ResetLyrics
 }
 
 @derive(Copy) enum WindowAction { Minimize, Maximize, Drag, Close }
@@ -78,6 +80,7 @@ struct State {
     host: u64, image: ui.ImageId = ui.ImageId.none(), frame: u64 = 0, frames: u64 = 0
     started: u64 = 0, duration: u64 = 0, elapsed: u64 = 0, notes: Vec<Note> = []
     playing: bool = false, batch: u64 = 0
+    lyric_offset: i64 = 0, pending_status: str = ""
 }
 
 fn edit(mut s: State, key: str, move value: str) {
@@ -150,6 +153,8 @@ fn initial_stage(s: State, action: str) -> str {
         "rescan-vocals" => "Rescanning vocals from packaged audio…"
         "resync-lyrics" => "Fetching synced lyrics & realigning chart…"
         "save-song-chart" => "Updating song chart & Project.gp4…"
+        "shift-lyrics" => "Saving lyrics timing & Project.gp4…"
+        "reencode-video" => "Re-encoding Bink 2 video (safe single-pass)…"
         "build" => "Building & validating PS4 package…"
         "check" => "Checking pack…"
         "gp4" => "Refreshing Project.gp4…"
@@ -316,7 +321,27 @@ fn receive(mut s: State, move r: Reply, mut cmds: ui.Cmds<Msg>) needs { std.sys.
             s.frames = r.frames
             s.frame = 0
             s.playing = true
+            if s.status.is_empty() && !s.pending_status.is_empty() {
+                s.status = s.pending_status.clone()
+            }
+            s.pending_status = ""
             cmds.send(.Tick(s.seq))
+        }
+        "shift-lyrics" => {
+            s.notes = move r.notes
+            s.duration = r.duration
+            s.lyric_offset = 0
+            s.form.offset_ms = 0
+            s.playing = false
+            s.frame = 0
+            s.elapsed = 0
+        }
+        "reencode-video" => {
+            s.songs = move r.songs
+            s.has_video = true
+            s.form.video = ""
+            s.pending_status = s.status.clone()
+            send(mut s, "play", mut cmds)
         }
         "stop" => s.playing = false
         _ => {}
@@ -336,6 +361,8 @@ fn navigate(mut s: State, move page: str) {
     s.show_settings = false
     s.editing_draft = false
     s.edit_tab = "details"
+    s.lyric_offset = 0
+    s.pending_status = ""
     let mode = if page == "Download" { "download" } else { "new" }
     s.form = Form { pack: s.form.pack.clone(), videos: s.config.bink, online: true,
                     add_mode: mode, romanize: s.form.romanize, extra_sources: true }
@@ -359,6 +386,9 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 s.screen = "Songs"
                 s.editing_draft = false
                 s.picking = ""
+                s.lyric_offset = 0
+                s.pending_status = ""
+                s.form.video = ""
                 s.status = ""
                 s.error = ""
             } else { navigate(mut s, move page) }
@@ -403,8 +433,10 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.form.kind = match key {
                 "location" => "folder"
                 "reference" => "chart"
+                "preview-video" => "video"
                 _ => key.clone()
             }
+            if key == "preview-video" { s.playing = false; s.frame = 0 }
             let current = match key {
                 "audio" => if s.form.audio.is_empty() { "" } else { std.path.parent(s.form.audio) ?? "" }
                 "video" => if s.form.video.is_empty() { "" } else { std.path.parent(s.form.video) ?? "" }
@@ -433,11 +465,16 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 let key = s.picking.clone()
                 s.picking = ""
                 s.page = 0
-                edit(mut s, key.clone(), move path)
-                if s.screen == "Add song" && key == "audio" && s.form.add_mode == "new" {
-                    send(mut s, "probe-audio", mut cmds)
-                } else if s.screen == "Add song" && key == "chart" && s.form.add_mode == "chart" {
-                    send(mut s, "inspect", mut cmds)
+                if key == "preview-video" {
+                    s.form.video = move path
+                    send(mut s, "reencode-video", mut cmds)
+                } else {
+                    edit(mut s, key.clone(), move path)
+                    if s.screen == "Add song" && key == "audio" && s.form.add_mode == "new" {
+                        send(mut s, "probe-audio", mut cmds)
+                    } else if s.screen == "Add song" && key == "chart" && s.form.add_mode == "chart" {
+                        send(mut s, "inspect", mut cmds)
+                    }
                 }
             }
         }
@@ -490,10 +527,32 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .Play(i) => {
             s.form.id = s.songs[i].id.clone()
+            s.form.video = ""
+            s.form.offset_ms = 0
+            s.has_video = s.songs[i].video
+            s.lyric_offset = 0
+            s.pending_status = ""
             s.title = "${s.songs[i].artist}   /   ${s.songs[i].title}"
             send(mut s, "play", mut cmds)
         }
+        .ShiftLyrics(delta) => {
+            let lim = if s.duration > 100u64 { s.duration.to_i64() - 100i64 } else { 600000i64 }
+            let next = s.lyric_offset + delta
+            s.lyric_offset = std.num.max(0i64 - lim, std.num.min(lim, next))
+            s.error = ""
+        }
+        .ResetLyrics => {
+            s.lyric_offset = 0
+            s.error = ""
+        }
         .Do(op) => {
+            if op == "shift-lyrics" {
+                if s.lyric_offset == 0i64 { return move cmds }
+                s.form.offset_ms = s.lyric_offset
+            }
+            if op == "reencode-video" {
+                s.form.video = ""
+            }
             if s.playing { s.playing = false }
             if op == "download" && s.form.provider == "url" {
                 s.form.source = s.form.query.clone()
