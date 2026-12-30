@@ -1,0 +1,963 @@
+--- a/libavcodec/bink2enc.c	2026-12-30 15:13:10.966331294 +0700
++++ b/libavcodec/bink2enc.c	2026-12-30 15:13:10.967376285 +0700
+@@ -162,7 +162,18 @@
+ }
+ 
+ /* Forward transform: the numerical inverse of the decoder's 1-D IDCT. */
+-static void init_forward_dct(double f[8][8])
++static void init_inv_q(float out[37][64], const int32_t qmat[4][64])
++{
++    for (int q = 0; q <= 36; q++) {
++        const int32_t *qm = qmat[q & 3];
++        int shift = q >> 2;
++        out[q][0] = 0.0f;
++        for (int pos = 1; pos < 64; pos++)
++            out[q][pos] = 128.0f / (float)((int64_t)qm[pos] << shift);
++    }
++}
++
++static void init_forward_dct(float f[8][8], float ft[8][8])
+ {
+     const int s = 1 << 14;
+     double a[64], inv[64];
+@@ -208,27 +219,35 @@
+         }
+     }
+     for (int i = 0; i < 8; i++)
+-        for (int j = 0; j < 8; j++)
+-            f[i][j] = inv[i * 8 + j];
++        for (int j = 0; j < 8; j++) {
++            float v = (float)inv[i * 8 + j];
++            f[i][j] = v;
++            ft[j][i] = v;
++        }
+ }
+ 
+-static void forward_dct(const double f[8][8], const double px[64], double out[64])
++static void forward_dct(const float f[8][8], const float ft[8][8], const float px[64], float out[64])
+ {
+-    double t[8][8];
+-    for (int i = 0; i < 8; i++)
++    float t[8][8];
++    for (int i = 0; i < 8; i++) {
++        const float *fi = f[i];
+         for (int j = 0; j < 8; j++) {
+-            double acc = 0.0;
+-            for (int m = 0; m < 8; m++)
+-                acc += f[i][m] * px[j * 8 + m];
+-            t[i][j] = acc;
++            const float *p = px + j * 8;
++            t[i][j] = fi[0] * p[0] + fi[1] * p[1] + fi[2] * p[2] + fi[3] * p[3]
++                    + fi[4] * p[4] + fi[5] * p[5] + fi[6] * p[6] + fi[7] * p[7];
+         }
+-    for (int i = 0; i < 8; i++)
+-        for (int k = 0; k < 8; k++) {
+-            double acc = 0.0;
+-            for (int j = 0; j < 8; j++)
+-                acc += t[i][j] * f[k][j];
+-            out[i * 8 + k] = 64.0 * acc;
++    }
++    for (int i = 0; i < 8; i++) {
++        float *o = out + i * 8;
++        for (int k = 0; k < 8; k++)
++            o[k] = 0.0f;
++        for (int j = 0; j < 8; j++) {
++            float tij = 64.0f * t[i][j];
++            const float *fj = ft[j];
++            for (int k = 0; k < 8; k++)
++                o[k] += tij * fj[k];
+         }
++    }
+ }
+ 
+ /* ---------------------------------------------------------------- planes */
+@@ -268,11 +287,7 @@
+         av_freep(&f->p[i].data);
+ }
+ 
+-static void frame_copy(B2Frame *dst, const B2Frame *src)
+-{
+-    for (int i = 0; i < 3; i++)
+-        memcpy(dst->p[i].data, src->p[i].data, (size_t)src->p[i].stride * src->p[i].rows);
+-}
++/* Ref/recon frames are swapped by struct pointer in encode_picture(). */
+ 
+ static void plane_fill(B2Plane *p, const uint8_t *src, ptrdiff_t linesize)
+ {
+@@ -465,11 +480,44 @@
+     }
+ }
+ 
+-static size_t block_cost(const int *levels, int cb1)
++static inline size_t level_bits(int level)
++{
++    uint32_t v = FFABS(level);
++    if (v <= 3)
++        return v + 1;
++    uint32_t pfx = (uint32_t)av_log2(v - 2) + 3;
++    uint32_t ub = pfx - 1 < 12 ? pfx : 12;
++    return ub + (pfx - 3) + 1;
++}
++
++static void block_cost_both(const int *levels, size_t *c1, size_t *c2)
+ {
+-    BW c = { .count = 1 };
+-    write_block_acs(&c, levels, cb1);
+-    return c.nbits;
++    size_t b1 = 0, b2 = 0;
++    int idx = 1;
++    while (idx < 64) {
++        int nz = idx;
++        while (nz < 64 && !levels[zigzag[nz]])
++            nz++;
++        if (nz >= 64) {
++            b1 += ac_bits1[SYM_EOB];
++            b2 += ac_bits2[SYM_EOB];
++            break;
++        }
++        int run = nz - idx;
++        if (run <= 10) {
++            b1 += ac_bits1[run];
++            b2 += ac_bits2[run];
++        } else {
++            b1 += ac_bits1[SYM_ESC_RUN] + 6;
++            b2 += ac_bits2[SYM_ESC_RUN] + 6;
++        }
++        size_t lb = level_bits(levels[zigzag[nz]]);
++        b1 += lb;
++        b2 += lb;
++        idx = nz + 1;
++    }
++    *c1 = b1;
++    *c2 = b2;
+ }
+ 
+ static void write_mv_component(BW *s, int v)
+@@ -644,38 +692,38 @@
+ }
+ 
+ typedef struct QBlock {
+-    double dc_target;
++    float dc_target;
+     int levels[64];
+     int deq[64];
+     int has_ac;
+ } QBlock;
+ 
+-static void analyse_block(const double f[8][8], const double px[64],
+-                          const int32_t qmat[4][64], int q, double deadzone, QBlock *b)
++static void analyse_block(const float f[8][8], const float ft[8][8], const float px[64],
++                          const int32_t qmat[4][64], const float inv_q[37][64], int q, float deadzone, QBlock *b)
+ {
+-    double coef[64];
++    float coef[64];
+     const int32_t *qm = qmat[q & 3];
++    const float *iq = inv_q[q];
+     int shift = q >> 2;
+ 
+-    forward_dct(f, px, coef);
++    forward_dct(f, ft, px, coef);
+     memset(b->levels, 0, sizeof(b->levels));
+     memset(b->deq, 0, sizeof(b->deq));
+     b->has_ac = 0;
+     for (int pos = 1; pos < 64; pos++) {
+-        double step = (double)((int64_t)qm[pos] << shift) / 128.0;
+-        double r = coef[pos] / step;
+-        int l = (int)floor(fabs(r) + deadzone);
+-        if (l > MAX_LEVEL)
+-            l = MAX_LEVEL;
+-        if (r < 0.0)
+-            l = -l;
++        float r = coef[pos] * iq[pos];
++        int l = (int)(fabsf(r) + deadzone);
+         if (l) {
++            if (l > MAX_LEVEL)
++                l = MAX_LEVEL;
++            if (r < 0.0f)
++                l = -l;
+             b->levels[pos] = l;
+             b->has_ac = 1;
+             b->deq[pos] = (int)(((((int64_t)l * qm[pos]) << shift) + 0x40) >> 7);
+         }
+     }
+-    b->dc_target = coef[0] / 8.0;
++    b->dc_target = coef[0] * 0.125f;
+ }
+ 
+ static inline void luma_block_pos(int bx, int by, int k, int *x, int *y)
+@@ -779,12 +827,28 @@
+ 
+ /* ---------------------------------------------------------------- slice state */
+ 
++#define TRIED_HASH_SIZE 512
++#define TRIED_HASH_MASK (TRIED_HASH_SIZE - 1)
++
+ typedef struct ResidualPlan {
+     QBlock y[16], v[4], u[4];
++    uint32_t y_cbp, u_cbp, v_cbp;
++    int y_cb1, u_cb1, v_cb1;
++    DcCode y_dc[16], u_dc[4], v_dc[4];
++    uint8_t recon_y[1024], recon_u[256], recon_v[256];
+     int chroma_on;
+     uint8_t pred_y[4][256], pred_u[4][64], pred_v[4][64];
+ } ResidualPlan;
+ 
++typedef struct IntraPlan {
++    QBlock y[16], u[4], v[4];
++    uint32_t y_cbp, u_cbp, v_cbp;
++    int y_cb1, u_cb1, v_cb1;
++    int y_a[16], u_a[4], v_a[4];
++    DcCode y_dc[16], u_dc[4], v_dc[4];
++    uint8_t recon_y[1024], recon_u[256], recon_v[256];
++} IntraPlan;
++
+ typedef struct SliceCtx {
+     BW bw;
+     int sb, se;
+@@ -797,9 +861,12 @@
+     Mv *mvs;             ///< bw * 8
+     int mcur, mprev;
+     int *ydc_bufs[2], *udc_bufs[2], *vdc_bufs[2];
+-    Mv *tried;
+-    int nb_tried, tried_alloc;
++    uint32_t tried_key[TRIED_HASH_SIZE];
++    uint32_t tried_stamp[TRIED_HASH_SIZE];
++    uint32_t tried_gen;
++    int nb_tried;
+     ResidualPlan plans[2];
++    IntraPlan intra_plan;
+ } SliceCtx;
+ 
+ typedef struct Bink2EncContext {
+@@ -816,7 +883,11 @@
+     int w, h, bw, bh;
+     int nb_slices;
+     int slice_start[MAX_SLICES], slice_end[MAX_SLICES];
+-    double fdct[8][8];
++    float fdct[8][8];
++    float fdct_t[8][8];
++    float inv_q_intra_luma[37][64];
++    float inv_q_intra_chroma[37][64];
++    float inv_q_inter[37][64];
+     B2Frame src, recon, ref;
+     int have_ref;
+     Mv *prev_mvs, *prev_mvs_next;
+@@ -933,11 +1004,14 @@
+ 
+ /* ---------------------------------------------------------------- macroblocks */
+ 
+-static void src_block(const B2Plane *pl, int x0, int y0, double px[64])
++static void src_block(const B2Plane *pl, int x0, int y0, float px[64])
+ {
+-    for (int y = 0; y < 8; y++)
++    const uint8_t *row = pl->data + (ptrdiff_t)y0 * pl->stride + x0;
++    for (int y = 0; y < 8; y++) {
+         for (int x = 0; x < 8; x++)
+-            px[y * 8 + x] = AT(pl, x0 + x, y0 + y);
++            px[y * 8 + x] = (float)row[x];
++        row += pl->stride;
++    }
+ }
+ 
+ static void reconstruct_intra(B2Plane *dst, int x0, int y0, int dc, const int *deq)
+@@ -953,12 +1027,16 @@
+ 
+ static void sum_costs(const QBlock *b, int n, uint32_t cbp, size_t *c1, size_t *c2)
+ {
+-    *c1 = *c2 = 0;
++    size_t s1 = 0, s2 = 0;
+     for (int k = 0; k < n; k++)
+         if (cbp >> k & 1) {
+-            *c1 += block_cost(b[k].levels, 1);
+-            *c2 += block_cost(b[k].levels, 0);
++            size_t k1, k2;
++            block_cost_both(b[k].levels, &k1, &k2);
++            s1 += k1;
++            s2 += k2;
+         }
++    *c1 = s1;
++    *c2 = s2;
+ }
+ 
+ static uint32_t encode_luma_intra(Bink2EncContext *s, SliceCtx *sc, BW *bw, int bx, int by,
+@@ -973,10 +1051,10 @@
+ 
+     for (int k = 0; k < 16; k++) {
+         int x0, y0;
+-        double px[64];
++        float px[64];
+         luma_block_pos(bx, by, k, &x0, &y0);
+         src_block(&s->src.p[0], x0, y0, px);
+-        analyse_block(s->fdct, px, quant_intra_luma, s->q, s->deadzone, &blocks[k]);
++        analyse_block(s->fdct, s->fdct_t, px, quant_intra_luma, s->inv_q_intra_luma, s->q, (float)s->deadzone, &blocks[k]);
+         if (blocks[k].has_ac)
+             cbp |= 1U << k;
+     }
+@@ -1028,10 +1106,10 @@
+ 
+     for (int k = 0; k < 4; k++) {
+         int x0, y0;
+-        double px[64];
++        float px[64];
+         chroma_block_pos(bx, by, k, &x0, &y0);
+         src_block(plane, x0, y0, px);
+-        analyse_block(s->fdct, px, quant_intra_chroma, s->q, s->deadzone, &blocks[k]);
++        analyse_block(s->fdct, s->fdct_t, px, quant_intra_chroma, s->inv_q_intra_chroma, s->q, (float)s->deadzone, &blocks[k]);
+         if (blocks[k].has_ac)
+             cbp |= 1U << k;
+     }
+@@ -1065,55 +1143,66 @@
+     return full;
+ }
+ 
+-/* Estimated intra bits and distortion, without writing or changing state. */
++/* Estimated intra bits and distortion; caches the plan for encode_intra_cached(). */
+ static void intra_cost(Bink2EncContext *s, SliceCtx *sc, int bx, int by, int top, int left,
+                        uint32_t cbp_y, uint32_t cbp_v, uint32_t cbp_u, size_t *obits, double *osse)
+ {
++    IntraPlan *ip = &sc->intra_plan;
+     BW bits = { .count = 1 };
+     double sse = 0;
+     int dcq = quant_dc[q_dc_index(s->q)];
++    float dz = (float)s->deadzone;
+     {
+-        QBlock blocks[16];
+         uint32_t cbp = 0;
+         size_t c1, c2;
+-        int prev_row[8], a[16] = { 0 };
+-        DcCode codes[16];
++        int cb1, prev_row[8];
++        memset(ip->y_a, 0, sizeof(ip->y_a));
+         for (int k = 0; k < 16; k++) {
+             int x0, y0;
+-            double px[64];
++            float px[64];
+             luma_block_pos(bx, by, k, &x0, &y0);
+             src_block(&s->src.p[0], x0, y0, px);
+-            analyse_block(s->fdct, px, quant_intra_luma, s->q, s->deadzone, &blocks[k]);
+-            if (blocks[k].has_ac)
++            analyse_block(s->fdct, s->fdct_t, px, quant_intra_luma, s->inv_q_intra_luma, s->q, dz, &ip->y[k]);
++            if (ip->y[k].has_ac)
+                 cbp |= 1U << k;
+         }
+-        sum_costs(blocks, 16, cbp, &c1, &c2);
+-        write_cbp_luma(&bits, cbp, cbp_y, cbp && c1 < c2);
++        sum_costs(ip->y, 16, cbp, &c1, &c2);
++        cb1 = cbp && c1 < c2;
++        ip->y_cbp = cbp;
++        ip->y_cb1 = cb1;
++        write_cbp_luma(&bits, cbp, cbp_y, cb1);
+         bits.nbits += FFMIN(c1, c2);
+         for (int i = 0; i < 8; i++)
+             prev_row[i] = sc->ydc_prev[bx * 4 + i];
+         for (int k = 0; k < 16; k++) {
+-            int pred = luma_pred(k, a, sc->ydc_cur, prev_row, top, left);
+-            int delta = (int)round(blocks[k].dc_target) - pred, r;
+-            quant_dc_delta(FFABS(delta), dcq, &codes[k].v, &r);
+-            codes[k].neg = delta < 0;
+-            a[k] = av_clip(delta < 0 ? pred - r : pred + r, 0, 0x7FF);
++            int pred = luma_pred(k, ip->y_a, sc->ydc_cur, prev_row, top, left);
++            int delta = (int)roundf(ip->y[k].dc_target) - pred, r;
++            quant_dc_delta(FFABS(delta), dcq, &ip->y_dc[k].v, &r);
++            ip->y_dc[k].neg = delta < 0;
++            ip->y_a[k] = av_clip(delta < 0 ? pred - r : pred + r, 0, 0x7FF);
+         }
+-        write_dcs(&bits, codes, 16);
++        write_dcs(&bits, ip->y_dc, 16);
+         for (int k = 0; k < 16; k++) {
+-            int x0, y0, c[64];
+-            luma_block_pos(bx, by, k, &x0, &y0);
++            int quad = k / 4, blk = k % 4;
++            int lx = (quad & 1) * 16 + (blk & 1) * 8;
++            int ly = (quad >> 1) * 16 + (blk >> 1) * 8;
++            int x0 = bx * 32 + lx, y0 = by * 32 + ly, c[64];
+             if (cbp >> k & 1)
+-                memcpy(c, blocks[k].deq, sizeof(c));
++                memcpy(c, ip->y[k].deq, sizeof(c));
+             else
+                 memset(c, 0, sizeof(c));
+-            c[0] = a[k] * 8 + 32;
++            c[0] = ip->y_a[k] * 8 + 32;
+             idct_int(c);
+-            for (int y = 0; y < 8; y++)
++            for (int y = 0; y < 8; y++) {
++                uint8_t *ro = ip->recon_y + (ly + y) * 32 + lx;
++                const uint8_t *so = &AT(&s->src.p[0], x0, y0 + y);
+                 for (int x = 0; x < 8; x++) {
+-                    int d = av_clip(c[y * 8 + x], 0, 255) - AT(&s->src.p[0], x0 + x, y0 + y);
++                    uint8_t v = av_clip_uint8(c[y * 8 + x]);
++                    int d = v - so[x];
++                    ro[x] = v;
+                     sse += (double)(d * d);
+                 }
++            }
+         }
+     }
+     for (int pass = 0; pass < 2; pass++) {
+@@ -1121,55 +1210,113 @@
+         const int *cur  = plane_id == 1 ? sc->udc_cur : sc->vdc_cur;
+         const int *prev = plane_id == 1 ? sc->udc_prev : sc->vdc_prev;
+         uint32_t prev_cbp = plane_id == 1 ? cbp_u : cbp_v;
++        QBlock *blocks = plane_id == 1 ? ip->u : ip->v;
++        int *a = plane_id == 1 ? ip->u_a : ip->v_a;
++        DcCode *codes = plane_id == 1 ? ip->u_dc : ip->v_dc;
++        uint8_t *recon = plane_id == 1 ? ip->recon_u : ip->recon_v;
+         const B2Plane *plane = &s->src.p[plane_id];
+-        QBlock blocks[4];
+         uint32_t cbp = 0;
+         size_t c1, c2;
+-        int cb1, prev_row[4], a[4] = { 0 };
+-        DcCode codes[4];
++        int cb1, prev_row[4];
++        memset(a, 0, 4 * sizeof(int));
+         for (int k = 0; k < 4; k++) {
+             int x0, y0;
+-            double px[64];
++            float px[64];
+             chroma_block_pos(bx, by, k, &x0, &y0);
+             src_block(plane, x0, y0, px);
+-            analyse_block(s->fdct, px, quant_intra_chroma, s->q, s->deadzone, &blocks[k]);
++            analyse_block(s->fdct, s->fdct_t, px, quant_intra_chroma, s->inv_q_intra_chroma, s->q, dz, &blocks[k]);
+             if (blocks[k].has_ac)
+                 cbp |= 1U << k;
+         }
+         sum_costs(blocks, 4, cbp, &c1, &c2);
+         cb1 = cbp && c1 < c2;
++        if (plane_id == 1) {
++            ip->u_cbp = cbp;
++            ip->u_cb1 = cb1;
++        } else {
++            ip->v_cbp = cbp;
++            ip->v_cb1 = cb1;
++        }
+         write_cbp_chroma(&bits, cb1 ? cbp | cbp << 16 : cbp, prev_cbp);
+         bits.nbits += FFMIN(c1, c2);
+         for (int i = 0; i < 4; i++)
+             prev_row[i] = prev[bx * 2 + i];
+         for (int k = 0; k < 4; k++) {
+             int pred = chroma_pred(k, a, cur, prev_row, top, left);
+-            int delta = (int)round(blocks[k].dc_target) - pred, r;
++            int delta = (int)roundf(blocks[k].dc_target) - pred, r;
+             quant_dc_delta(FFABS(delta), dcq, &codes[k].v, &r);
+             codes[k].neg = delta < 0;
+             a[k] = av_clip(delta < 0 ? pred - r : pred + r, 0, 0x7FF);
+         }
+         write_dcs(&bits, codes, 4);
+         for (int k = 0; k < 4; k++) {
+-            int x0, y0, c[64];
+-            chroma_block_pos(bx, by, k, &x0, &y0);
++            int lx = (k & 1) * 8, ly = (k >> 1) * 8;
++            int x0 = bx * 16 + lx, y0 = by * 16 + ly, c[64];
+             if (cbp >> k & 1)
+                 memcpy(c, blocks[k].deq, sizeof(c));
+             else
+                 memset(c, 0, sizeof(c));
+             c[0] = a[k] * 8 + 32;
+             idct_int(c);
+-            for (int y = 0; y < 8; y++)
++            for (int y = 0; y < 8; y++) {
++                uint8_t *ro = recon + (ly + y) * 16 + lx;
++                const uint8_t *so = &AT(plane, x0, y0 + y);
+                 for (int x = 0; x < 8; x++) {
+-                    int d = av_clip(c[y * 8 + x], 0, 255) - AT(plane, x0 + x, y0 + y);
++                    uint8_t v = av_clip_uint8(c[y * 8 + x]);
++                    int d = v - so[x];
++                    ro[x] = v;
+                     sse += (double)(d * d);
+                 }
++            }
+         }
+     }
+     *obits = bits.nbits;
+     *osse = sse;
+ }
+ 
++static void encode_intra_cached(Bink2EncContext *s, SliceCtx *sc, BW *bw, int bx, int by,
++                                const IntraPlan *ip, uint32_t *cbp_y, uint32_t *cbp_v, uint32_t *cbp_u)
++{
++    write_cbp_luma(bw, ip->y_cbp, *cbp_y, ip->y_cb1);
++    *cbp_y = ip->y_cb1 ? ip->y_cbp | ip->y_cbp << 16 : ip->y_cbp;
++    write_dcs(bw, ip->y_dc, 16);
++    memcpy(sc->ydc_cur, ip->y_a, sizeof(ip->y_a));
++    sc->ydc_new[bx * 4 + 4] = ip->y_a[10];
++    sc->ydc_new[bx * 4 + 5] = ip->y_a[11];
++    sc->ydc_new[bx * 4 + 6] = ip->y_a[14];
++    sc->ydc_new[bx * 4 + 7] = ip->y_a[15];
++    for (int k = 0; k < 16; k++)
++        if (ip->y_cbp >> k & 1)
++            write_block_acs(bw, ip->y[k].levels, ip->y_cb1);
++    for (int y = 0; y < 32; y++)
++        memcpy(&AT(&s->recon.p[0], bx * 32, by * 32 + y), ip->recon_y + y * 32, 32);
++
++    for (int pass = 0; pass < 2; pass++) {
++        int plane_id = pass ? 1 : 2;
++        uint32_t cbp = plane_id == 1 ? ip->u_cbp : ip->v_cbp;
++        int cb1 = plane_id == 1 ? ip->u_cb1 : ip->v_cb1;
++        uint32_t full = cb1 ? cbp | cbp << 16 : cbp;
++        uint32_t *prev_cbp = plane_id == 1 ? cbp_u : cbp_v;
++        const int *a = plane_id == 1 ? ip->u_a : ip->v_a;
++        const DcCode *codes = plane_id == 1 ? ip->u_dc : ip->v_dc;
++        const QBlock *blocks = plane_id == 1 ? ip->u : ip->v;
++        const uint8_t *recon = plane_id == 1 ? ip->recon_u : ip->recon_v;
++        int *cur = plane_id == 1 ? sc->udc_cur : sc->vdc_cur;
++        int *nw = plane_id == 1 ? sc->udc_new : sc->vdc_new;
++        write_cbp_chroma(bw, full, *prev_cbp);
++        *prev_cbp = full;
++        write_dcs(bw, codes, 4);
++        memcpy(cur, a, 4 * sizeof(int));
++        nw[bx * 2 + 2] = a[2];
++        nw[bx * 2 + 3] = a[3];
++        for (int k = 0; k < 4; k++)
++            if (cbp >> k & 1)
++                write_block_acs(bw, blocks[k].levels, cb1);
++        for (int y = 0; y < 16; y++)
++            memcpy(&AT(&s->recon.p[plane_id], bx * 16, by * 16 + y), recon + y * 16, 16);
++    }
++}
++
+ /* The reference decoder keeps only the picture rounded up to 16 luma
+  * pixels, so prediction may not reach past that. */
+ static int mv_valid_blk(const Bink2EncContext *s, int bx, int by, int blk, Mv mv)
+@@ -1205,33 +1352,53 @@
+ static int sad_blk(const Bink2EncContext *s, int bx, int by, int blk, Mv mv, int limit)
+ {
+     int xoff = bx * 32 + (blk & 1) * 16, yoff = by * 32 + (blk & 2) * 8;
+-    uint8_t buf[256];
++    const B2Plane *src = &s->src.p[0];
++    ptrdiff_t sst = src->stride;
++    const uint8_t *sp = src->data + (ptrdiff_t)yoff * sst + xoff;
+     int sad = 0;
++    if (!((mv.x | mv.y) & 1)) {
++        const B2Plane *r = &s->ref.p[0];
++        ptrdiff_t rst = r->stride;
++        const uint8_t *rp = r->data + (ptrdiff_t)(yoff + (mv.y >> 1)) * rst + xoff + (mv.x >> 1);
++        for (int y = 0; y < 16; y++) {
++            for (int x = 0; x < 16; x++)
++                sad += FFABS(rp[x] - sp[x]);
++            if (sad > limit)
++                return sad;
++            rp += rst;
++            sp += sst;
++        }
++        return sad;
++    }
++    uint8_t buf[256];
+     mc_luma16(&s->ref.p[0], xoff, yoff, mv, buf);
+     for (int y = 0; y < 16; y++) {
++        const uint8_t *bp = buf + y * 16;
+         for (int x = 0; x < 16; x++)
+-            sad += FFABS(buf[y * 16 + x] - AT(&s->src.p[0], xoff + x, yoff + y));
++            sad += FFABS(bp[x] - sp[x]);
+         if (sad > limit)
+             return sad;
++        sp += sst;
+     }
+     return sad;
+ }
+ 
+ static int tried_add(SliceCtx *sc, Mv mv)
+ {
+-    for (int i = 0; i < sc->nb_tried; i++)
+-        if (mv_eq(sc->tried[i], mv))
+-            return 0;
+-    if (sc->nb_tried >= sc->tried_alloc) {
+-        int na = sc->tried_alloc * 2 + 128;
+-        Mv *nt = av_realloc_array(sc->tried, na, sizeof(*nt));
+-        if (!nt)
++    uint32_t key = (uint32_t)(uint16_t)mv.x | ((uint32_t)(uint16_t)mv.y << 16);
++    uint32_t h = (key * 2654435761U) >> 23;
++    for (int probe = 0; probe < TRIED_HASH_SIZE; probe++) {
++        uint32_t slot = (h + probe) & TRIED_HASH_MASK;
++        if (sc->tried_stamp[slot] != sc->tried_gen) {
++            sc->tried_stamp[slot] = sc->tried_gen;
++            sc->tried_key[slot] = key;
++            sc->nb_tried++;
++            return 1;
++        }
++        if (sc->tried_key[slot] == key)
+             return 0;
+-        sc->tried = nt;
+-        sc->tried_alloc = na;
+     }
+-    sc->tried[sc->nb_tried++] = mv;
+-    return 1;
++    return 0;
+ }
+ 
+ static void try_mv(const Bink2EncContext *s, SliceCtx *sc, int bx, int by,
+@@ -1264,6 +1431,10 @@
+     Mv best = zero_mv, c;
+     int best_sad = INT_MAX, lim = s->search * 2, step = 8;
+ 
++    if (++sc->tried_gen == 0) {
++        memset(sc->tried_stamp, 0, sizeof(sc->tried_stamp));
++        sc->tried_gen = 1;
++    }
+     sc->nb_tried = 0;
+     try_mv(s, sc, bx, by, blks, nblks, zero_mv, &best, &best_sad);
+     for (int i = 0; i < ncands; i++) {
+@@ -1299,50 +1470,65 @@
+     double sse = 0, chroma_sse = 0, chroma_sse_none = 0, with, without;
+     uint32_t cbp = 0;
+     size_t c1, c2;
+-    int dcq = quant_dc[q_dc_index(s->q)];
++    int cb1, dcq = quant_dc[q_dc_index(s->q)];
+     int a[16] = { 0 };
+-    DcCode codes[16];
++    float dz = (float)s->deadzone;
+ 
+     predict_mb(s, bx, by, mvs, plan->pred_y, plan->pred_u, plan->pred_v);
+     for (int k = 0; k < 16; k++) {
+-        int quad = k / 4, blk = k % 4, x0, y0;
+-        double px[64];
+-        luma_block_pos(bx, by, k, &x0, &y0);
+-        for (int y = 0; y < 8; y++)
+-            for (int x = 0; x < 8; x++) {
+-                double pxv = plan->pred_y[quad][((blk >> 1) * 8 + y) * 16 + (blk & 1) * 8 + x];
+-                px[y * 8 + x] = (double)AT(&s->src.p[0], x0 + x, y0 + y) - pxv;
+-            }
+-        analyse_block(s->fdct, px, quant_inter, s->q, s->deadzone, &plan->y[k]);
++        int quad = k / 4, blk = k % 4;
++        int lx = (quad & 1) * 16 + (blk & 1) * 8;
++        int ly = (quad >> 1) * 16 + (blk >> 1) * 8;
++        int x0 = bx * 32 + lx, y0 = by * 32 + ly;
++        const uint8_t *py = plan->pred_y[quad] + (blk >> 1) * 8 * 16 + (blk & 1) * 8;
++        const uint8_t *so = &AT(&s->src.p[0], x0, y0);
++        float px[64];
++        for (int y = 0; y < 8; y++) {
++            for (int x = 0; x < 8; x++)
++                px[y * 8 + x] = (float)((int)so[x] - (int)py[x]);
++            so += s->src.p[0].stride;
++            py += 16;
++        }
++        analyse_block(s->fdct, s->fdct_t, px, quant_inter, s->inv_q_inter, s->q, dz, &plan->y[k]);
+         if (plan->y[k].has_ac)
+             cbp |= 1U << k;
+     }
+     sum_costs(plan->y, 16, cbp, &c1, &c2);
+-    write_cbp_luma(&bits, cbp, cbp_y_p, cbp && c1 < c2);
++    cb1 = cbp && c1 < c2;
++    plan->y_cbp = cbp;
++    plan->y_cb1 = cb1;
++    write_cbp_luma(&bits, cbp, cbp_y_p, cb1);
+     bits.nbits += FFMIN(c1, c2);
+     for (int k = 0; k < 16; k++) {
+         int pred = luma_pred_inter(k, a);
+-        int delta = (int)round(plan->y[k].dc_target) - pred, r;
+-        quant_dc_delta(FFABS(delta), dcq, &codes[k].v, &r);
+-        codes[k].neg = delta < 0;
++        int delta = (int)roundf(plan->y[k].dc_target) - pred, r;
++        quant_dc_delta(FFABS(delta), dcq, &plan->y_dc[k].v, &r);
++        plan->y_dc[k].neg = delta < 0;
+         a[k] = av_clip(delta < 0 ? pred - r : pred + r, -0x7FF, 0x7FF);
+     }
+-    write_dcs(&bits, codes, 16);
++    write_dcs(&bits, plan->y_dc, 16);
+     for (int k = 0; k < 16; k++) {
+-        int quad = k / 4, blk = k % 4, x0, y0, c[64];
+-        luma_block_pos(bx, by, k, &x0, &y0);
++        int quad = k / 4, blk = k % 4;
++        int lx = (quad & 1) * 16 + (blk & 1) * 8;
++        int ly = (quad >> 1) * 16 + (blk >> 1) * 8;
++        int x0 = bx * 32 + lx, y0 = by * 32 + ly, c[64];
+         if (cbp >> k & 1)
+             memcpy(c, plan->y[k].deq, sizeof(c));
+         else
+             memset(c, 0, sizeof(c));
+         c[0] = a[k] * 8 + 32;
+         idct_int(c);
+-        for (int y = 0; y < 8; y++)
++        for (int y = 0; y < 8; y++) {
++            const uint8_t *py = plan->pred_y[quad] + ((blk >> 1) * 8 + y) * 16 + (blk & 1) * 8;
++            const uint8_t *so = &AT(&s->src.p[0], x0, y0 + y);
++            uint8_t *ro = plan->recon_y + (ly + y) * 32 + lx;
+             for (int x = 0; x < 8; x++) {
+-                int pv = plan->pred_y[quad][((blk >> 1) * 8 + y) * 16 + (blk & 1) * 8 + x];
+-                int d = av_clip(pv + c[y * 8 + x], 0, 255) - AT(&s->src.p[0], x0 + x, y0 + y);
++                uint8_t v = av_clip_uint8(py[x] + c[y * 8 + x]);
++                int d = v - so[x];
++                ro[x] = v;
+                 sse += (double)(d * d);
+             }
++        }
+     }
+ 
+     for (int pass = 0; pass < 2; pass++) {
+@@ -1350,48 +1536,66 @@
+         const B2Plane *plane = &s->src.p[plane_id];
+         uint8_t (*pred)[64] = plane_id == 1 ? plan->pred_u : plan->pred_v;
+         QBlock *out = plane_id == 1 ? plan->u : plan->v;
++        DcCode *ccodes = plane_id == 1 ? plan->u_dc : plan->v_dc;
++        uint8_t *recon = plane_id == 1 ? plan->recon_u : plan->recon_v;
+         uint32_t prev_cbp = plane_id == 1 ? cbp_u_p : cbp_v_p, ccbp = 0;
+-        int cb1, ca[4] = { 0 };
+-        DcCode ccodes[4];
++        int ca[4] = { 0 };
+         for (int k = 0; k < 4; k++) {
+             int x0, y0;
+-            double px[64];
++            float px[64];
+             chroma_block_pos(bx, by, k, &x0, &y0);
+-            for (int y = 0; y < 8; y++)
++            const uint8_t *so = &AT(plane, x0, y0);
++            const uint8_t *po = pred[k];
++            for (int y = 0; y < 8; y++) {
+                 for (int x = 0; x < 8; x++)
+-                    px[y * 8 + x] = (double)AT(plane, x0 + x, y0 + y) - (double)pred[k][y * 8 + x];
+-            analyse_block(s->fdct, px, quant_inter, s->q, s->deadzone, &out[k]);
++                    px[y * 8 + x] = (float)((int)so[x] - (int)po[x]);
++                so += plane->stride;
++                po += 8;
++            }
++            analyse_block(s->fdct, s->fdct_t, px, quant_inter, s->inv_q_inter, s->q, dz, &out[k]);
+             if (out[k].has_ac)
+                 ccbp |= 1U << k;
+         }
+         sum_costs(out, 4, ccbp, &c1, &c2);
+         cb1 = ccbp && c1 < c2;
++        if (plane_id == 1) {
++            plan->u_cbp = ccbp;
++            plan->u_cb1 = cb1;
++        } else {
++            plan->v_cbp = ccbp;
++            plan->v_cb1 = cb1;
++        }
+         write_cbp_chroma(&chroma_bits, cb1 ? ccbp | ccbp << 16 : ccbp, prev_cbp);
+         chroma_bits.nbits += FFMIN(c1, c2);
+         for (int k = 0; k < 4; k++) {
+             int pdc = chroma_pred_inter(k, ca);
+-            int delta = (int)round(out[k].dc_target) - pdc, r;
++            int delta = (int)roundf(out[k].dc_target) - pdc, r;
+             quant_dc_delta(FFABS(delta), dcq, &ccodes[k].v, &r);
+             ccodes[k].neg = delta < 0;
+             ca[k] = av_clip(delta < 0 ? pdc - r : pdc + r, -0x7FF, 0x7FF);
+         }
+         write_dcs(&chroma_bits, ccodes, 4);
+         for (int k = 0; k < 4; k++) {
+-            int x0, y0, c[64];
+-            chroma_block_pos(bx, by, k, &x0, &y0);
++            int lx = (k & 1) * 8, ly = (k >> 1) * 8;
++            int x0 = bx * 16 + lx, y0 = by * 16 + ly, c[64];
+             if (ccbp >> k & 1)
+                 memcpy(c, out[k].deq, sizeof(c));
+             else
+                 memset(c, 0, sizeof(c));
+             c[0] = ca[k] * 8 + 32;
+             idct_int(c);
+-            for (int y = 0; y < 8; y++)
++            for (int y = 0; y < 8; y++) {
++                const uint8_t *so = &AT(plane, x0, y0 + y);
++                const uint8_t *po = pred[k] + y * 8;
++                uint8_t *ro = recon + (ly + y) * 16 + lx;
+                 for (int x = 0; x < 8; x++) {
+-                    int sv = AT(plane, x0 + x, y0 + y), pv = pred[k][y * 8 + x];
+-                    int d = av_clip(pv + c[y * 8 + x], 0, 255) - sv, d0 = pv - sv;
++                    uint8_t v = av_clip_uint8(po[x] + c[y * 8 + x]);
++                    int d = v - so[x], d0 = po[x] - so[x];
++                    ro[x] = v;
+                     chroma_sse += (double)(d * d);
+                     chroma_sse_none += (double)(d0 * d0);
+                 }
++            }
+         }
+     }
+     with    = chroma_sse + s->lambda * (double)(1 + chroma_bits.nbits);
+@@ -1456,21 +1660,24 @@
+         write_mv1(&c, mv_sub(mv1, pred));
+         mv1_bits = c.nbits;
+     }
+-    for (int b = 0; b < 4; b++) {
+-        int sb;
+-        cands[ncands] = mv1;
+-        mv4[b] = search(s, sc, bx, by, &b, 1, cands, ncands + 1, &sb);
+-        sad4 += sb;
+-    }
+     for (int i = 0; i < 4; i++)
+         m1x4[i] = mv1;
+-    four_ok = s->mv4 && !mv4_eq(mv4, m1x4) && sad4 < sad1;
+-    if (four_ok) {
+-        BW c = { .count = 1 };
+-        Mv raw[4];
+-        raw4(sc, bx, top, left, mv4, raw);
+-        write_mv4(&c, raw);
+-        mv4_bits = c.nbits;
++    four_ok = 0;
++    if (s->mv4) {
++        for (int b = 0; b < 4; b++) {
++            int sb;
++            cands[ncands] = mv1;
++            mv4[b] = search(s, sc, bx, by, &b, 1, cands, ncands + 1, &sb);
++            sad4 += sb;
++        }
++        four_ok = !mv4_eq(mv4, m1x4) && sad4 < sad1;
++        if (four_ok) {
++            BW c = { .count = 1 };
++            Mv raw[4];
++            raw4(sc, bx, top, left, mv4, raw);
++            write_mv4(&c, raw);
++            mv4_bits = c.nbits;
++        }
+     }
+     {
+         BW c = { .count = 1 };
+@@ -1518,7 +1725,8 @@
+      * of inter blocks there from whatever memory it finds. An intra block
+      * there predicts from those DCs and can then shade its visible
+      * neighbours through the DC smoothing, so keep such macroblocks inter. */
+-    if (bx * 32 + 32 <= FFALIGN(s->w, 16) && by * 32 + 32 <= FFALIGN(s->h, 16)) {
++    if (bx * 32 + 32 <= FFALIGN(s->w, 16) && by * 32 + 32 <= FFALIGN(s->h, 16)
++        && best_cost >= 1536.0 + lambda * 24.0) {
+         size_t bits;
+         double sse;
+         intra_cost(s, sc, bx, by, top, left, cbp_y, cbp_v, cbp_u, &bits, &sse);
+@@ -1552,88 +1760,38 @@
+                             uint32_t cbp_y_p, uint32_t cbp_v_p, uint32_t cbp_u_p,
+                             const ResidualPlan *plan, uint32_t *ny, uint32_t *nv, uint32_t *nu)
+ {
+-    int dcq = quant_dc[q_dc_index(s->q)];
+-    uint32_t cbp = 0;
+-    size_t c1, c2;
+-    int cb1, a[16] = { 0 };
+-    DcCode codes[16];
++    uint32_t cbp = plan->y_cbp;
++    int cb1 = plan->y_cb1;
+     uint32_t new_cbps[2] = { 0 };
+ 
+-    for (int k = 0; k < 16; k++)
+-        if (plan->y[k].has_ac)
+-            cbp |= 1U << k;
+-    sum_costs(plan->y, 16, cbp, &c1, &c2);
+-    cb1 = cbp && c1 < c2;
+     write_cbp_luma(bw, cbp, cbp_y_p, cb1);
+     *ny = cb1 ? cbp | cbp << 16 : cbp;
+-    for (int k = 0; k < 16; k++) {
+-        int pred = luma_pred_inter(k, a);
+-        int delta = (int)round(plan->y[k].dc_target) - pred, r;
+-        quant_dc_delta(FFABS(delta), dcq, &codes[k].v, &r);
+-        codes[k].neg = delta < 0;
+-        a[k] = av_clip(delta < 0 ? pred - r : pred + r, -0x7FF, 0x7FF);
+-    }
+-    write_dcs(bw, codes, 16);
++    write_dcs(bw, plan->y_dc, 16);
+     for (int k = 0; k < 16; k++)
+         if (cbp >> k & 1)
+             write_block_acs(bw, plan->y[k].levels, cb1);
+-    for (int k = 0; k < 16; k++) {
+-        int quad = k / 4, blk = k % 4, x0, y0, c[64];
+-        luma_block_pos(bx, by, k, &x0, &y0);
+-        if (cbp >> k & 1)
+-            memcpy(c, plan->y[k].deq, sizeof(c));
+-        else
+-            memset(c, 0, sizeof(c));
+-        c[0] = a[k] * 8 + 32;
+-        idct_int(c);
+-        for (int y = 0; y < 8; y++)
+-            for (int x = 0; x < 8; x++) {
+-                int pv = plan->pred_y[quad][((blk >> 1) * 8 + y) * 16 + (blk & 1) * 8 + x];
+-                AT(&s->recon.p[0], x0 + x, y0 + y) = av_clip_uint8(pv + c[y * 8 + x]);
+-            }
+-    }
++    for (int y = 0; y < 32; y++)
++        memcpy(&AT(&s->recon.p[0], bx * 32, by * 32 + y), plan->recon_y + y * 32, 32);
+ 
+     bw_bit(bw, plan->chroma_on);
+     if (plan->chroma_on) {
+         for (int i = 0; i < 2; i++) {
+             int plane_id = i ? 1 : 2;
+             const QBlock *blocks = plane_id == 1 ? plan->u : plan->v;
+-            const uint8_t (*pred)[64] = plane_id == 1 ? plan->pred_u : plan->pred_v;
+-            uint32_t prev_cbp = plane_id == 1 ? cbp_u_p : cbp_v_p, ccbp = 0, full;
+-            int ccb1, ca[4] = { 0 };
+-            DcCode cc[4];
+-            for (int k = 0; k < 4; k++)
+-                if (blocks[k].has_ac)
+-                    ccbp |= 1U << k;
+-            sum_costs(blocks, 4, ccbp, &c1, &c2);
+-            ccb1 = ccbp && c1 < c2;
+-            full = ccb1 ? ccbp | ccbp << 16 : ccbp;
++            uint32_t prev_cbp = plane_id == 1 ? cbp_u_p : cbp_v_p;
++            uint32_t ccbp = plane_id == 1 ? plan->u_cbp : plan->v_cbp;
++            int ccb1 = plane_id == 1 ? plan->u_cb1 : plan->v_cb1;
++            const DcCode *cc = plane_id == 1 ? plan->u_dc : plan->v_dc;
++            const uint8_t *recon = plane_id == 1 ? plan->recon_u : plan->recon_v;
++            uint32_t full = ccb1 ? ccbp | ccbp << 16 : ccbp;
+             write_cbp_chroma(bw, full, prev_cbp);
+             new_cbps[i] = full;
+-            for (int k = 0; k < 4; k++) {
+-                int pdc = chroma_pred_inter(k, ca);
+-                int delta = (int)round(blocks[k].dc_target) - pdc, r;
+-                quant_dc_delta(FFABS(delta), dcq, &cc[k].v, &r);
+-                cc[k].neg = delta < 0;
+-                ca[k] = av_clip(delta < 0 ? pdc - r : pdc + r, -0x7FF, 0x7FF);
+-            }
+             write_dcs(bw, cc, 4);
+             for (int k = 0; k < 4; k++)
+                 if (ccbp >> k & 1)
+                     write_block_acs(bw, blocks[k].levels, ccb1);
+-            for (int k = 0; k < 4; k++) {
+-                int x0, y0, c[64];
+-                chroma_block_pos(bx, by, k, &x0, &y0);
+-                if (ccbp >> k & 1)
+-                    memcpy(c, blocks[k].deq, sizeof(c));
+-                else
+-                    memset(c, 0, sizeof(c));
+-                c[0] = ca[k] * 8 + 32;
+-                idct_int(c);
+-                for (int y = 0; y < 8; y++)
+-                    for (int x = 0; x < 8; x++)
+-                        AT(&s->recon.p[plane_id], x0 + x, y0 + y) = av_clip_uint8(pred[k][y * 8 + x] + c[y * 8 + x]);
+-            }
++            for (int y = 0; y < 16; y++)
++                memcpy(&AT(&s->recon.p[plane_id], bx * 16, by * 16 + y), recon + y * 16, 16);
+         }
+     } else {
+         for (int blk = 0; blk < 4; blk++) {
+@@ -1746,9 +1904,7 @@
+             case 0:
+                 write_quant_delta(bw, s->q - q0);
+                 sc->quants[sc->qpos + bx * 2] = s->q;
+-                cbp_y = encode_luma_intra(s, sc, bw, bx, by, top, left, cbp_y);
+-                cbp_v = encode_chroma_intra(s, sc, bw, 2, bx, by, top, left, cbp_v);
+-                cbp_u = encode_chroma_intra(s, sc, bw, 1, bx, by, top, left, cbp_u);
++                encode_intra_cached(s, sc, bw, bx, by, &sc->intra_plan, &cbp_y, &cbp_v, &cbp_u);
+                 predict_intra_mvs(sc, bx, top, left);
+                 break;
+             case 1: {
+@@ -1857,7 +2013,7 @@
+     FFSWAP(Mv *, s->prev_mvs, s->prev_mvs_next);
+     if ((ret = assemble(avctx, pkt)) < 0)
+         return ret;
+-    frame_copy(&s->ref, &s->recon);
++    FFSWAP(B2Frame, s->ref, s->recon);
+     s->have_ref = 1;
+     return 0;
+ }
+@@ -2002,7 +2158,10 @@
+     if (avctx->flags & AV_CODEC_FLAG_QSCALE)
+         s->q_opt = av_clip(avctx->global_quality / FF_QP2LAMBDA, 0, 36);
+     s->cur_q = s->q_opt;
+-    init_forward_dct(s->fdct);
++    init_forward_dct(s->fdct, s->fdct_t);
++    init_inv_q(s->inv_q_intra_luma, quant_intra_luma);
++    init_inv_q(s->inv_q_intra_chroma, quant_intra_chroma);
++    init_inv_q(s->inv_q_inter, quant_inter);
+ 
+     if ((ret = frame_alloc(&s->src, s->w, s->h)) < 0 ||
+         (ret = frame_alloc(&s->recon, s->w, s->h)) < 0 ||
+@@ -2052,7 +2211,6 @@
+         av_freep(&sc->bw.buf);
+         av_freep(&sc->quants);
+         av_freep(&sc->mvs);
+-        av_freep(&sc->tried);
+         for (int j = 0; j < 2; j++) {
+             av_freep(&sc->ydc_bufs[j]);
+             av_freep(&sc->udc_bufs[j]);
+@@ -2074,7 +2232,7 @@
+     { "search", "motion search range in pixels", OFFSET(search), AV_OPT_TYPE_INT, { .i64 = 32 }, 0, 1024, VE },
+     { "mv4", "allow one vector per 16x16 block", OFFSET(mv4), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VE },
+     { "rowflag", "value of the intra row flags", OFFSET(row_flag), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VE },
+-    { "flags_b2", "container video flags; the low 2 bits pick 2, 3, 4 or 8 slices", OFFSET(container_flags), AV_OPT_TYPE_INT, { .i64 = 0x12 }, 0, INT_MAX, VE },
++    { "flags_b2", "container video flags; the low 2 bits pick 2, 3, 4 or 8 slices", OFFSET(container_flags), AV_OPT_TYPE_INT, { .i64 = 0x13 }, 0, INT_MAX, VE },
+     { NULL },
+ };
+ 

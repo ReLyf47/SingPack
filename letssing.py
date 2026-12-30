@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -29,9 +30,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 # ---------------------------------------------------------------- constants
@@ -251,12 +254,12 @@ def octave_shift(song: dict) -> int:
 
 
 def build_voice(notes: list[dict], breaks: list[int], clock, song_end: float,
-                bonus_notes: bool, transpose: int = 0):
+                bonus_notes: bool, transpose: int = 0, no_lyrics: bool = False):
     """Return the (pages, lyrics, notes_full) layers for one singer."""
     if not notes:
         return [], [], []
 
-    rendered = render_lyrics(notes, breaks)
+    rendered = [] if no_lyrics else render_lyrics(notes, breaks)
     lyrics: list[tuple[float, float, str]] = []
     notes_full: list[tuple[float, float, str]] = []
 
@@ -271,21 +274,32 @@ def build_voice(notes: list[dict], breaks: list[int], clock, song_end: float,
             notes_full.append((t1, t2, f"#p{midi}#.-"))
             continue
 
+        suffix = "#h" if (bonus_notes and note["kind"] in ("*", "G")) else ""
+        if no_lyrics:
+            notes_full.append((t1, t2, f"#p{midi}#.{suffix}"))
+            continue
+
         lyric_start, text = t1, rendered[index]
         if text is None:
             lyric_start, _, text = lyrics.pop()
         lyrics.append((lyric_start, t2, text))
         # '#h' highlights a lyric as a bonus note, worth extra points when hit.
         # UltraStar calls these golden notes: '*' sung, 'G' rapped.
-        suffix = "#h" if (bonus_notes and note["kind"] in ("*", "G")) else ""
         notes_full.append((t1, t2, f"#p{midi}#.{text.strip()}{suffix}"))
 
     return build_pages(notes, breaks, clock, song_end), lyrics, notes_full
 
 
+def is_no_lyrics(tags: dict, args=None) -> bool:
+    if getattr(args, "no_lyrics", False):
+        return True
+    raw = str(tags.get("NOLYRICS") or tags.get("LYRICSLESS") or "").strip().lower()
+    return raw in ("1", "true", "yes")
+
+
 def build_vxla(song: dict, clock, song_end: float, language: str,
                bonus_notes: bool, feat: bool = False,
-               transpose: int | None = None) -> str:
+               transpose: int | None = None, no_lyrics: bool = False) -> str:
     """Render a .vxla annotation file.
 
     The game ships two charts per song and they are not the same document:
@@ -306,7 +320,7 @@ def build_vxla(song: dict, clock, song_end: float, language: str,
     shift = octave_shift(song) if transpose is None else transpose
 
     pages, lyrics, notes_full = build_voice(voice1, breaks, clock, song_end,
-                                            bonus_notes, shift)
+                                            bonus_notes, shift, no_lyrics=no_lyrics)
 
     parts = ['<?xml version="1.0" encoding="UTF-8"?>\r\n\r\n',
              '<AnnotationFile version="3.0">\r\n']
@@ -322,7 +336,7 @@ def build_vxla(song: dict, clock, song_end: float, language: str,
     parts.append(interval_layer("notes_full", notes_full))
     if feat:
         pages2, lyrics2, notes2 = build_voice(voice2, breaks, clock, song_end,
-                                              bonus_notes, shift)
+                                              bonus_notes, shift, no_lyrics=no_lyrics)
         parts.append(interval_layer("pages2", pages2))
         parts.append(interval_layer("lyrics2", lyrics2))
         parts.append(interval_layer("notes2_full", notes2))
@@ -402,9 +416,84 @@ def probe_duration(path: Path) -> float:
     return int(h) * 3600 + int(m) * 60 + float(s)
 
 
-def encode_audio(ffmpeg: str, src: Path, dst: Path) -> None:
-    run([ffmpeg, "-y", "-i", str(src), "-vn", "-c:a", "libvorbis",
-         "-ar", str(AUDIO_RATE), "-ac", str(AUDIO_CHANNELS), "-q:a", "5", str(dst)])
+def probe_video_duration(path: Path, ffmpeg: str | None = None) -> float | None:
+    """Video stream length in seconds if ffprobe can determine it."""
+    probe = None
+    if ffmpeg:
+        sibling = Path(ffmpeg).with_name("ffprobe" + Path(ffmpeg).suffix)
+        if sibling.is_file():
+            probe = str(sibling)
+    probe = probe or shutil.which("ffprobe")
+    if not probe:
+        return None
+    for entries in ("stream=duration", "format=duration"):
+        out = subprocess.run(
+            [probe, "-v", "error", "-select_streams", "V:0", "-show_entries", entries,
+             "-of", "default=nw=1:nk=1", str(path)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        try:
+            value = float(out.stdout.decode().strip().splitlines()[0])
+            if value > 0 and math.isfinite(value):
+                return value
+        except (ValueError, IndexError):
+            continue
+    return None
+
+
+def _run_ffmpeg_progress(cmd: list[str], on_progress=None):
+    """Stream FFmpeg -progress pipe:1 output without deadlocking stderr."""
+    stderr_lines: list[str] = []
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as proc:
+        def drain_stderr():
+            for raw in proc.stderr:
+                stderr_lines.append(raw.decode("utf-8", "replace"))
+
+        err_thread = threading.Thread(target=drain_stderr, daemon=True)
+        err_thread.start()
+        last_frame = 0
+        last_time = 0.0
+        saw_end = False
+        for raw in proc.stdout:
+            line = raw.decode("utf-8", "replace").strip()
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            if key == "frame":
+                try:
+                    last_frame = max(last_frame, int(value.strip()))
+                    if on_progress:
+                        on_progress(last_frame, last_time)
+                except ValueError:
+                    pass
+            elif key == "out_time_us":
+                try:
+                    last_time = max(last_time, int(value.strip()) / 1_000_000.0)
+                    if on_progress:
+                        on_progress(last_frame, last_time)
+                except ValueError:
+                    pass
+            elif key == "progress" and value.strip() == "end":
+                saw_end = True
+        code = proc.wait()
+        err_thread.join()
+    return code, saw_end, last_frame, "".join(stderr_lines).strip()
+
+
+def encode_audio(ffmpeg: str, src: Path, dst: Path, duration: float | None = None,
+                 progress=None) -> None:
+    cmd = [ffmpeg, "-y", "-v", "error", "-i", str(src), "-vn", "-c:a", "libvorbis",
+           "-ar", str(AUDIO_RATE), "-ac", str(AUDIO_CHANNELS), "-q:a", "5", str(dst)]
+    if not progress or not duration or duration <= 0:
+        run(cmd)
+        return
+    cmd = [ffmpeg, "-y", "-v", "error", "-progress", "pipe:1", *cmd[4:]]
+    code, _, _, err = _run_ffmpeg_progress(
+        cmd, lambda _f, t: progress(min(1.0, t / duration), f"{min(t, duration):.0f}s / {duration:.0f}s"))
+    if code != 0:
+        tail = err.splitlines()[-15:]
+        raise BuildError("command failed: " + " ".join(cmd) + "\n" + "\n".join(tail))
+    progress(1.0, f"{duration:.0f}s / {duration:.0f}s")
 
 
 def encode_preview(ffmpeg: str, src: Path, dst: Path, start: float) -> None:
@@ -460,21 +549,203 @@ def native_bink() -> str | None:
     return None
 
 
-def encode_native(ffmpeg, src, dst, duration, color, bitrate):
+def stitch_bink2(chunk_paths: list[Path], dst: Path) -> int:
+    """Concatenate audio-free KB2j chunks into one valid KB2j file."""
+    if not chunk_paths:
+        raise BuildError("Bink 2 produced no video chunks.")
+    if len(chunk_paths) == 1:
+        chunk_paths[0].replace(dst)
+        header = dst.read_bytes()[:48]
+        return struct.unpack_from("<I", header, 8)[0]
+
+    meta = None
+    frame_entries: list[int] = []
+    chunks_payload: list[tuple[Path, int, int]] = []
+    largest_frame = 0
+    total_payload = 0
+
+    for path in chunk_paths:
+        size = path.stat().st_size
+        if size < 52:
+            raise BuildError(f"Bink 2 chunk {path.name} is truncated.")
+        with path.open("rb") as src:
+            header = src.read(48)
+            if len(header) < 48 or header[:4] != b"KB2j":
+                raise BuildError(f"Unexpected Bink 2 header in {path.name}.")
+            nframes, _maxf, _nframes2, w, h, fps_n, fps_d, vflags, atracks, kb2_extra = (
+                struct.unpack_from("<10I", header, 8))
+            if atracks != 0 or nframes == 0:
+                raise BuildError(f"Invalid Bink 2 chunk {path.name} (frames={nframes}, audio={atracks}).")
+            cur_meta = (w, h, fps_n, fps_d, vflags, kb2_extra)
+            if meta is None:
+                meta = cur_meta
+            elif cur_meta != meta:
+                raise BuildError(f"Mismatched Bink 2 chunk parameters in {path.name}.")
+            table_bytes = src.read(4 * (nframes + 1))
+            if len(table_bytes) < 4 * (nframes + 1):
+                raise BuildError(f"Truncated Bink 2 frame table in {path.name}.")
+            offsets = struct.unpack(f"<{nframes + 1}I", table_bytes)
+            data_start = 48 + 4 * (nframes + 1)
+            payload_len = (offsets[-1] & ~1) - data_start
+            if payload_len <= 0 or data_start + payload_len > size:
+                raise BuildError(f"Invalid Bink 2 frame offsets in {path.name}.")
+            for i in range(nframes):
+                fsize = (offsets[i + 1] & ~1) - (offsets[i] & ~1)
+                if fsize <= 0 or (fsize & 3):
+                    raise BuildError(f"Invalid Bink 2 frame size in {path.name}.")
+                key = offsets[i] & 1
+                frame_entries.append((fsize, key))
+                if fsize > largest_frame:
+                    largest_frame = fsize
+            chunks_payload.append((path, data_start, payload_len))
+            total_payload += payload_len
+
+    total_frames = len(frame_entries)
+    header_size = 48 + 4 * (total_frames + 1)
+    total_size = header_size + total_payload
+    if total_size > 0xFFFFFFFF:
+        raise BuildError("Combined Bink 2 video exceeds 4 GiB limit.")
+    w, h, fps_n, fps_d, vflags, kb2_extra = meta
+    with dst.open("wb") as out:
+        out.write(b"KB2j")
+        out.write(struct.pack("<11I", total_size - 8, total_frames, largest_frame, total_frames,
+                              w, h, fps_n, fps_d, vflags, 0, kb2_extra))
+        offset = header_size
+        table = bytearray(4 * (total_frames + 1))
+        for i, (fsize, key) in enumerate(frame_entries):
+            struct.pack_into("<I", table, i * 4, offset | key)
+            offset += fsize
+        struct.pack_into("<I", table, total_frames * 4, offset)
+        out.write(table)
+        for path, data_start, payload_len in chunks_payload:
+            with path.open("rb") as src:
+                src.seek(data_start)
+                remaining = payload_len
+                while remaining > 0:
+                    buf = src.read(min(1024 * 1024, remaining))
+                    if not buf:
+                        raise BuildError(f"Unexpected EOF copying {path.name}.")
+                    out.write(buf)
+                    remaining -= len(buf)
+    return total_frames
+
+
+def encode_native(ffmpeg, src, dst, duration, color, bitrate, progress=None):
     frames = max(1, round(duration * VIDEO_FPS))
-    source = (["-i", str(src)] if src else
-              ["-f", "lavfi", "-i", f"color=c={color}:s={VIDEO_W}x{VIDEO_H}:r={VIDEO_FPS}"])
     scale = (f"fps={VIDEO_FPS},scale={VIDEO_W}:{VIDEO_H}:force_original_aspect_ratio=decrease:"
              f"out_range=full,pad={VIDEO_W}:{VIDEO_H}:(ow-iw)/2:(oh-ih)/2")
-    progress = run([ffmpeg, "-y", "-xerror", "-v", "error", "-progress", "pipe:1", *source,
-                    "-map", "0:V:0", "-vf", scale, "-frames:v", str(frames), "-an",
-                    "-pix_fmt", "yuv420p", "-color_range", "pc", "-c:v", "bink2video",
-                    "-b:v", str(bitrate * 8), "-f", "bink2", str(dst)])
-    # Shorter sources end before the audio. Check the header against actual output.
-    counts = re.findall(rb"^frame=\s*(\d+)", progress, re.M)
-    if not counts or not 0 < int(counts[-1]) <= frames or b"progress=end" not in progress:
+    cpus = os.cpu_count() or 1
+    enc_flags = ["-pix_fmt", "yuv420p", "-color_range", "pc", "-c:v", "bink2video",
+                 "-flags_b2", "19", "-mv4", "0", "-search", "12",
+                 "-b:v", str(bitrate * 8), "-f", "bink2"]
+    started = time.monotonic()
+
+    src_dur = probe_video_duration(src, ffmpeg) if src else None
+    effective_dur = min(duration, src_dur) if src_dur and src_dur > 0 else duration
+    target_frames = max(1, min(frames, round(effective_dur * VIDEO_FPS)))
+
+    if src is None or not src_dur or target_frames <= 250 or cpus < 4:
+        source = (["-i", str(src)] if src else
+                  ["-f", "lavfi", "-i", f"color=c={color}:s={VIDEO_W}x{VIDEO_H}:r={VIDEO_FPS}"])
+        cmd = [ffmpeg, "-y", "-xerror", "-v", "error", "-progress", "pipe:1", *source,
+               "-map", "0:V:0", "-vf", scale, "-frames:v", str(frames), "-an",
+               "-threads", "0", *enc_flags, str(dst)]
+
+        def on_prog(done, _t):
+            if not progress:
+                return
+            elapsed = max(0.01, time.monotonic() - started)
+            fps = done / elapsed
+            eta = max(0.0, (frames - done) / max(0.1, fps))
+            progress(min(0.99, done / frames), "Encoding Bink 2 video",
+                     f"{done} / {frames} frames · {fps:.1f} fps · ~{eta:.0f}s left")
+
+        code, saw_end, last_frame, err = _run_ffmpeg_progress(cmd, on_prog)
+        if code != 0 or not saw_end or not 0 < last_frame <= frames:
+            raise BuildError("FFmpeg did not finish encoding Bink 2 video."
+                             + (f"\n{err[-1000:]}" if err else ""))
+        if progress:
+            progress(1.0, "Encoding Bink 2 video", f"{last_frame} / {last_frame} frames")
+        return last_frame
+
+    workers = min(max(2, cpus // 2), 8)
+    threads_per_worker = min(8, max(2, cpus // workers))
+    chunk_frames = max(125, int(math.ceil(target_frames / (workers * 2) / 125.0)) * 125)
+    jobs = []
+    pos = 0
+    while pos < target_frames:
+        nf = min(chunk_frames, target_frames - pos)
+        jobs.append((len(jobs), pos, nf, dst.with_name(f"chunk_{len(jobs):03d}.bk2")))
+        pos += nf
+
+    lock = threading.Lock()
+    done_per_chunk = [0] * len(jobs)
+
+    def encode_chunk(item):
+        idx, start_frame, nf, chunk_dst = item
+        start_sec = start_frame / VIDEO_FPS
+        if start_frame == 0:
+            seek = ["-i", str(src)]
+        else:
+            coarse = max(0.0, start_sec - 3.0)
+            fine = start_sec - coarse
+            seek = ["-ss", f"{coarse:.3f}", "-i", str(src), "-ss", f"{fine:.3f}"]
+        cmd = [ffmpeg, "-y", "-xerror", "-v", "error", "-progress", "pipe:1", *seek,
+               "-map", "0:V:0", "-vf", scale, "-frames:v", str(nf), "-an",
+               "-threads", str(threads_per_worker), *enc_flags, str(chunk_dst)]
+
+        def on_prog(done, _t):
+            with lock:
+                done_per_chunk[idx] = min(nf, done)
+                if progress:
+                    total_done = sum(done_per_chunk)
+                    elapsed = max(0.01, time.monotonic() - started)
+                    fps = total_done / elapsed
+                    eta = max(0.0, (target_frames - total_done) / max(0.1, fps))
+                    progress(min(0.96, total_done / target_frames), "Encoding Bink 2 video",
+                             f"{total_done} / {target_frames} frames · {fps:.1f} fps · ~{eta:.0f}s left · {workers} workers")
+
+        code, saw_end, last_frame, err = _run_ffmpeg_progress(cmd, on_prog)
+        if code != 0 or not saw_end or last_frame > nf:
+            # A final tail chunk past EOF may produce zero frames on some demuxers.
+            if idx == len(jobs) - 1 and last_frame == 0 and chunk_dst.stat().st_size == 0 if chunk_dst.exists() else False:
+                chunk_dst.unlink(missing_ok=True)
+                return idx, None, 0
+            raise BuildError(f"FFmpeg chunk {idx + 1}/{len(jobs)} failed."
+                             + (f"\n{err[-1000:]}" if err else ""))
+        if last_frame == 0:
+            chunk_dst.unlink(missing_ok=True)
+            return idx, None, 0
+        with lock:
+            done_per_chunk[idx] = last_frame
+        return idx, chunk_dst, last_frame
+
+    if progress:
+        progress(0.0, "Encoding Bink 2 video", f"0 / {target_frames} frames · {workers} workers")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = sorted(pool.map(encode_chunk, jobs), key=lambda r: r[0])
+
+    valid_chunks = []
+    saw_empty = False
+    for _idx, path, count in results:
+        if path is None or count == 0:
+            saw_empty = True
+            continue
+        if saw_empty:
+            raise BuildError("Bink 2 chunk encoding skipped a middle segment.")
+        valid_chunks.append(path)
+    if not valid_chunks:
         raise BuildError("FFmpeg did not finish encoding Bink 2 video.")
-    return int(counts[-1])
+    if progress:
+        progress(0.97, "Stitching Bink 2 video", f"{len(valid_chunks)} segments")
+    total_written = stitch_bink2(valid_chunks, dst)
+    for path in valid_chunks:
+        path.unlink(missing_ok=True)
+    if not 0 < total_written <= frames:
+        raise BuildError("Combined Bink 2 frame count out of range.")
+    if progress:
+        progress(1.0, "Encoding Bink 2 video", f"{total_written} frames")
+    return total_written
 
 
 def stage_frames(ffmpeg: str, src: Path | None, stage: Path,
@@ -549,7 +820,8 @@ def encode_bink(bink_exe: str, spec: str, dst: Path, bitrate: int) -> None:
         raise BuildError("Bink 2 produced no video. Check available disk space and the encoder window.")
 
 
-def write_video(ffmpeg, bink_exe, src, dst, duration, color=VIDEO_COLOR, bitrate=VIDEO_BITRATE):
+def write_video(ffmpeg, bink_exe, src, dst, duration, color=VIDEO_COLOR, bitrate=VIDEO_BITRATE,
+                progress=None):
     """Publish a video only after the encoder has finalized the complete file."""
     stage = dst.parents[2] / "_stage"
     stage.mkdir(exist_ok=True)
@@ -560,7 +832,7 @@ def write_video(ffmpeg, bink_exe, src, dst, duration, color=VIDEO_COLOR, bitrate
         if bitrate <= 0:
             raise BuildError("Video bitrate must be positive.")
         if Path(bink_exe).stem.lower() == "ffmpeg":
-            frames = encode_native(bink_exe, src, temp, duration, color, bitrate)
+            frames = encode_native(bink_exe, src, temp, duration, color, bitrate, progress=progress)
         else:
             spec, frames = stage_frames(ffmpeg, src, Path(folder), duration, color)
             encode_bink(bink_exe, spec, temp, bitrate)
@@ -699,7 +971,7 @@ def song_length(song: dict, tags: dict, clock, duration: float) -> float:
 
 
 def write_charts(songs: Path, song_id: str, song: dict, clock, song_end: float,
-                 tags: dict, args) -> int:
+                 tags: dict, args, no_lyrics: bool = False) -> int:
     """Write both .vxla files and report the transposition applied."""
     language = (tags.get("LANGUAGE") or args.language).lower()
     bonus = not getattr(args, "no_bonus_notes", False)
@@ -710,10 +982,10 @@ def write_charts(songs: Path, song_id: str, song: dict, clock, song_end: float,
 
     (songs / "vxla" / f"{song_id}.vxla").write_bytes(
         build_vxla(song, clock, song_end, language, bonus,
-                   transpose=shift).encode("utf-8"))
+                   transpose=shift, no_lyrics=no_lyrics).encode("utf-8"))
     (songs / "vxla_feat" / f"{song_id}_feat.vxla").write_bytes(
         build_vxla(song, clock, song_end, language, bonus, feat=True,
-                   transpose=shift).encode("utf-8"))
+                   transpose=shift, no_lyrics=no_lyrics).encode("utf-8"))
     return shift
 
 
@@ -735,7 +1007,7 @@ def resolve_asset(tags: dict, key: str, txt_path: Path, override: str | None):
     return path if path.exists() else None
 
 
-def cmd_add(args) -> int:
+def cmd_add(args, progress=None) -> int:
     pack = Path(args.pack)
     txt = Path(args.song)
     if not (pack / "name.txt").exists():
@@ -746,6 +1018,7 @@ def cmd_add(args) -> int:
     clock = make_clock(tags)
     title = clean_title(tags["TITLE"])
     song_id = args.id or song_id_from_title(title)
+    no_lyrics = is_no_lyrics(tags, args)
 
     # Checked before touching ffmpeg: two different songs can derive the same
     # id -- "Dernière Danse" by Kyo collides with the retail pack's entry --
@@ -766,7 +1039,7 @@ def cmd_add(args) -> int:
         if not existing_audio.exists():
             raise BuildError(f"--charts-only needs {song_id} already in the pack")
         song_end = song_length(song, tags, clock, probe_duration(existing_audio))
-        write_charts(songs, song_id, song, clock, song_end, tags, args)
+        write_charts(songs, song_id, song, clock, song_end, tags, args, no_lyrics=no_lyrics)
         print(f"[{song_id}] charts rewritten")
         return 0
 
@@ -791,7 +1064,7 @@ def cmd_add(args) -> int:
         duration = probe_duration(existing_audio)
         print(f"[{song_id}] video")
         write_video(require_ffmpeg(), bink_exe, video_src, bk2, duration,
-                    args.video_color, args.video_bitrate)
+                    args.video_color, args.video_bitrate, progress=progress)
         return 0
 
     ffmpeg = require_ffmpeg()
@@ -820,43 +1093,82 @@ def cmd_add(args) -> int:
         bink_exe = args.bink_exe
         if not args.no_video and not bink_exe:
             bink_exe = (native_bink() if video_src else None) or shutil.which("radvideo64.exe")
-        if args.no_video:
-            print("  video: skipped")
-        elif not bink_exe:
-            print("  video: skipped, no --bink-exe given")
-        else:
+        run_video = not args.no_video and bool(bink_exe)
+
+        prog_lock = threading.Lock()
+        parts = {"video": 0.0, "audio": 0.0, "preview": 0.0, "cover": 0.0, "charts": 0.0}
+        weights = ({"video": 0.72, "audio": 0.16, "preview": 0.05, "cover": 0.05, "charts": 0.02}
+                   if run_video else
+                   {"video": 0.0, "audio": 0.65, "preview": 0.18, "cover": 0.12, "charts": 0.05})
+        last_stage = ["Converting song" if not run_video else "Converting audio & video"]
+
+        def report_part(part: str, val: float, stage_text: str | None = None, detail: str = ""):
+            if not progress:
+                return
+            with prog_lock:
+                parts[part] = max(parts[part], min(1.0, val))
+                if stage_text:
+                    last_stage[0] = stage_text
+                total = min(0.96, sum(parts[k] * weights[k] for k in weights))
+                progress(total, last_stage[0], detail)
+
+        def do_video():
             print("  video" + ("" if video_src else f"  (solid {args.video_color})"))
             write_video(ffmpeg, bink_exe, video_src, songs / "videos" / f"{song_id}.bk2",
-                        duration, args.video_color, args.video_bitrate)
+                        duration, args.video_color, args.video_bitrate,
+                        progress=lambda v, st, det="": report_part("video", v, st, det))
 
-        print("  audio")
-        encode_audio(ffmpeg, audio_src, songs / "audio" / f"{song_id}.ogg")
+        def do_audio():
+            print("  audio")
+            encode_audio(ffmpeg, audio_src, songs / "audio" / f"{song_id}.ogg", duration,
+                         progress=lambda v, det="": report_part("audio", v, None, det if not run_video else ""))
 
         preview_start = (args.preview_start if args.preview_start is not None
                          else min(clock(song["notes"][0]["start"]),
                                   max(duration - PREVIEW_SECONDS, 0.0)))
-        print(f"  preview (from {preview_start:.1f}s)")
-        encode_preview(ffmpeg, audio_src,
-                       songs / "audio_preview" / f"{song_id}_preview.ogg", preview_start)
 
-        print("  cover")
-        cover_dst = songs / "covers" / f"{song_id}.png"
-        if cover_src:
-            encode_cover(ffmpeg, cover_src, cover_dst)
-        else:
-            if video_src and not args.video and not video_src.resolve().is_relative_to(txt.parent.resolve()):
-                video_src = None
-            if not auto_cover(ffmpeg, audio_src, video_src, cover_dst, args.video_color):
-                print("    no artwork or usable video, wrote a solid placeholder")
+        def do_preview():
+            print(f"  preview (from {preview_start:.1f}s)")
+            encode_preview(ffmpeg, audio_src,
+                           songs / "audio_preview" / f"{song_id}_preview.ogg", preview_start)
+            report_part("preview", 1.0)
 
-        print("  vxla" + ("  (P2 -> the *2 layers of _feat)" if duet
-                          else "  (_feat second-voice layers left empty)"))
-        write_charts(songs, song_id, song, clock, song_end, tags, args)
+        def do_cover():
+            print("  cover")
+            cover_dst = songs / "covers" / f"{song_id}.png"
+            if cover_src:
+                encode_cover(ffmpeg, cover_src, cover_dst)
+            else:
+                vsrc = video_src
+                if vsrc and not args.video and not vsrc.resolve().is_relative_to(txt.parent.resolve()):
+                    vsrc = None
+                if not auto_cover(ffmpeg, audio_src, vsrc, cover_dst, args.video_color):
+                    print("    no artwork or usable video, wrote a solid placeholder")
+            report_part("cover", 1.0)
 
-        print("  beats")
-        beats = build_beats(song_id, parse_number(tags["BPM"]), duration)
-        (songs / "beats" / f"{song_id}.json").write_text(
-            json.dumps(beats, indent=1, ensure_ascii=False), encoding="utf-8")
+        def do_charts():
+            print("  vxla" + ("  (no lyrics)" if no_lyrics else
+                              "  (P2 -> the *2 layers of _feat)" if duet
+                              else "  (_feat second-voice layers left empty)"))
+            write_charts(songs, song_id, song, clock, song_end, tags, args, no_lyrics=no_lyrics)
+            print("  beats")
+            beats = build_beats(song_id, parse_number(tags["BPM"]), duration)
+            (songs / "beats" / f"{song_id}.json").write_text(
+                json.dumps(beats, indent=1, ensure_ascii=False), encoding="utf-8")
+            report_part("charts", 1.0)
+
+        if args.no_video:
+            print("  video: skipped")
+        elif not bink_exe:
+            print("  video: skipped, no --bink-exe given")
+
+        tasks = [do_audio, do_preview, do_cover, do_charts]
+        if run_video:
+            tasks.insert(0, do_video)
+        with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+            futures = [pool.submit(fn) for fn in tasks]
+            for fut in futures:
+                fut.result()
 
         for path in songs.glob("*/*"):
             dest = pack / "Songs" / path.relative_to(songs)
@@ -865,24 +1177,29 @@ def cmd_add(args) -> int:
     return finish(pack, song_id, tags, title, args)
 
 
+_catalog_lock = threading.Lock()
+
+
 def finish(pack: Path, song_id: str, tags: dict, title: str, args) -> int:
     """Append or replace this song's catalog entry."""
-    catalog = load_catalog(pack)
-    catalog["songs"] = [s for s in catalog["songs"] if s["id"] != song_id]
-    catalog["songs"].append({
-        "id": song_id,
-        "artist": tags["ARTIST"],
-        "title": title,
-        "gender": args.gender,
-        "year": int(tags.get("YEAR") or args.year),
-        "timeless": "Timeless" if args.timeless else "",
-        "genre": args.genre,
-        "theme": args.theme,
-        "difficulty": args.difficulty,
-        "coopfriendly": "Coop" if args.coop else "",
-    })
-    save_catalog(pack, catalog)
-    print(f"  catalog: {len(catalog['songs'])} song(s)")
+    with _catalog_lock:
+        catalog = load_catalog(pack)
+        catalog["songs"] = [s for s in catalog["songs"] if s["id"] != song_id]
+        catalog["songs"].append({
+            "id": song_id,
+            "artist": tags["ARTIST"],
+            "title": title,
+            "gender": args.gender,
+            "year": int(tags.get("YEAR") or args.year),
+            "timeless": "Timeless" if args.timeless else "",
+            "genre": args.genre,
+            "theme": args.theme,
+            "difficulty": args.difficulty,
+            "coopfriendly": "Coop" if args.coop else "",
+        })
+        save_catalog(pack, catalog)
+        count = len(catalog["songs"])
+    print(f"  catalog: {count} song(s)")
     return 0
 
 
@@ -997,7 +1314,7 @@ def cmd_check(args) -> int:
 # ------------------------------------------------------------------- main
 
 
-def main(argv=None) -> int:
+def main(argv=None, progress=None) -> int:
     parser = argparse.ArgumentParser(
         prog="letssing", description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1044,6 +1361,8 @@ def main(argv=None) -> int:
     p.add_argument("--coop", action="store_true")
     p.add_argument("--no-bonus-notes", action="store_true",
                    help="do not turn UltraStar golden notes into #h bonus notes")
+    p.add_argument("--no-lyrics", action="store_true",
+                   help="omit on-screen lyrics while keeping pitch bars and scoring")
     p.add_argument("--transpose", type=int,
                    help="semitones to shift the chart, overriding the automatic "
                         "octave correction; 0 disables it")
@@ -1071,6 +1390,8 @@ def main(argv=None) -> int:
     args.content_id_given = "--content-id" in raw
     args.passcode_given = "--passcode" in raw
     try:
+        if args.func is cmd_add:
+            return cmd_add(args, progress=progress)
         return args.func(args)
     except BuildError as exc:
         print(f"error: {exc}", file=sys.stderr)

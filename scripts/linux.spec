@@ -11,6 +11,7 @@ for doc in ("TOOLING", "USAGE", "PACKAGING", "DESKTOP"):
     assets.append((str(root / "docs" / (doc + ".md")), "docs"))
 for name, path in (("python", Path(sysconfig.get_path("stdlib")) / "LICENSE.txt"),
                    ("numpy", next(site.glob("numpy-*.dist-info/LICENSE.txt"))),
+                   ("yt-dlp", next(site.glob("yt_dlp-*.dist-info/licenses/LICENSE"))),
                    ("pyinstaller", next(site.glob("pyinstaller-*.dist-info/licenses/COPYING.txt")))):
     assets.append((str(path), "licenses/" + name))
 

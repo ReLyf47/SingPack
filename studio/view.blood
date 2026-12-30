@@ -82,9 +82,10 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             text(mut v, "active", "CURRENT PACK", 11.0, 0x949bb6, true)
             text(mut v, "name", s.name, 16.0, 0xf7f6ff, true)
             v.spacer("gap", .Fill, .Fixed(5.0))
-            let managing = s.screen == "Songs" || s.screen == "Edit song" || s.screen == "Delete song"
+            let managing = s.screen == "Songs" || s.screen == "Edit song" || s.screen == "Delete song" || (s.screen == "Lyrics & timing draft" && s.editing_draft)
             links(mut v, "songs", "Songs  ·  ${s.songs.len()}", managing, .Go("Songs"))
-            links(mut v, "add", "Add songs", s.screen == "Add songs" || s.screen == "Review song", .Go("Add songs"))
+            let adding = s.screen == "Add song" || (s.screen == "Lyrics & timing draft" && !s.editing_draft) || s.screen == "Review library" || s.screen == "Import results"
+            links(mut v, "add", "Add song", adding, .Go("Add song"))
             links(mut v, "check", "Check & build", s.screen == "Check & build", .Do("check"))
         }
         v.space()
@@ -117,6 +118,60 @@ fn caption(mut v: ui.View<Msg>, name: str, symbol: str, action: WindowAction) {
     v.describe_label(name)
 }
 
+fn progress_banner(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(16.0, 12.0), bg: .Some(rgb(0x1c1f2e))
+        radius: 10.0, border_w: 1.0, border: .Some(rgb(0x3a3560))
+    })
+    let stage = if s.prog.stage.is_empty() { initial_stage(s, s.busy) } else { s.prog.stage.clone() }
+    v.col("progress-card", ui.Box { gap: 8.0, style: st }) { mut v =>
+        v.row("prog-head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            ui.kit.spinner(mut v, "spin", 16.0, rgb(0xb7a1ff))
+            text(mut v, "stage", stage, 15.0, 0xf2eeff, true)
+            v.space()
+            if !s.prog.indeterminate {
+                let pct = std.num.min(100u64, (std.num.max(0.0, s.prog.value) * 100.0 + 0.5).to_u64())
+                let pct_st = v.style(ui.Style { color: .Some(rgb(0x71ddbf)), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) })
+                v.text("pct", "${pct}%", pct_st)
+            }
+        }
+        if s.prog.indeterminate {
+            let phase = (s.poll_tick % 32u64).to_f32() / 16.0
+            let pos = if phase > 1.0 { 2.0 - phase } else { phase }
+            let lead = 0.01 + pos * 0.68
+            let trail = 1.0 - lead - 0.30
+            let cols: [ui.GridTrack; 3] = [.Fr { n: lead }, .Fr { n: 0.30 }, .Fr { n: trail }]
+            let track = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0x2a2e42)), clip_children: true })
+            v.grid("indet", ui.Box { w: .Fill, h: .Fixed(8.0), style: track }, cols) { mut v =>
+                v.spacer("a", .Fill, .Fixed(8.0))
+                let fill = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0xb7a1ff)) })
+                v.rect("b", ui.Box { w: .Fill, h: .Fixed(8.0), style: fill })
+                v.spacer("c", .Fill, .Fixed(8.0))
+            }
+        } else {
+            let clamped = std.num.max(0.0, std.num.min(1.0, s.prog.value))
+            let rest = 1.0 - clamped
+            let cols: [ui.GridTrack; 2] = if clamped <= 0.005 {
+                [.Fixed(0.0), .Fr { n: 1.0 }]
+            } else if rest <= 0.005 {
+                [.Fr { n: 1.0 }, .Fixed(0.0)]
+            } else {
+                [.Fr { n: clamped }, .Fr { n: rest }]
+            }
+            let track = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0x2a2e42)), clip_children: true })
+            let bar_col = if clamped >= 0.99 { 0x71ddbfu32 } else { 0xb7a1ffu32 }
+            v.grid("det", ui.Box { w: .Fill, h: .Fixed(8.0), style: track }, cols) { mut v =>
+                let fill = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(bar_col)) })
+                v.rect("fill", ui.Box { w: .Fill, h: .Fixed(8.0), style: fill })
+                v.spacer("rest", .Fill, .Fixed(8.0))
+            }
+        }
+        if !s.prog.detail.is_empty() {
+            text(mut v, "detail", s.prog.detail, 12.5, 0xa9afc3, false)
+        }
+    }
+}
+
 fn draw(s: State, mut v: ui.View<Msg>) {
     let root = v.style(ui.Style { bg: .Some(rgb(0x10121d)) })
     v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
@@ -134,19 +189,8 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                 }
             }
             text(mut v, "title", if pick { "Choose ${s.form.kind}" } else { s.screen.clone() }, 29.0, 0xf5f5ff, true)
-            if !s.busy.is_empty() {
-                let status = match s.busy {
-                    "add" => if s.form.video.is_empty() { "Converting song…" } else { "Converting audio and Bink 2 video…" }
-                    "edit" => if s.form.video.is_empty() { "Saving changes…" } else { "Converting video and saving changes…" }
-                    "delete" => "Deleting song…"
-                    "batch" => "Importing ${s.batch + 1} of ${s.charts.len()}…"
-                    "play" => "Preparing the song preview…"
-                    "lyrics" => "Looking up lyrics…"
-                    "autochart" => "Analyzing the recording…"
-                    "build" => "Building and validating the package…"
-                    _ => "Working…"
-                }
-                text(mut v, "busy", status, 15.0, 0xb7a1ff, true)
+            if !s.busy.is_empty() && s.busy != "browse" && s.busy != "browse-open" && s.busy != "probe-audio" && s.busy != "inspect" && s.busy != "stop" {
+                progress_banner(s, mut v)
             } else if !s.error.is_empty() {
                 v.scroll("errors", ui.Box { max_h: 112.0 }) { mut v => text(mut v, "error", s.error, 14.0, 0xff9d9d, false) }
             } else if !s.status.is_empty() { text(mut v, "status", s.status, 14.0, 0x71ddbf, false) }
@@ -216,7 +260,7 @@ fn songs(s: State, mut v: ui.View<Msg>) {
     label(mut v, "location", s.form.pack)
     v.row("actions", ui.Box { gap: 10.0 }) { mut v =>
         input(mut v, "search", "Search by title, artist or ID", s.search)
-        btn(mut v, "add", "Add songs", .Go("Add songs"), true)
+        btn(mut v, "add", "Add song", .Go("Add song"), true)
         btn(mut v, "check", "Check & build", .Do("check"), false)
     }
     let matches: Vec<u64> = []
@@ -228,10 +272,10 @@ fn songs(s: State, mut v: ui.View<Msg>) {
     if s.songs.is_empty() {
         v.col("first", ui.Box { style: panel(mut v), gap: 12.0 }) { mut v =>
             text(mut v, "title", "Add your first song", 21.0, 0xf6f5ff, true)
-            label(mut v, "body", "Start with an UltraStar chart or generate a draft from a recording.")
+            label(mut v, "body", "Pick audio, video & lyrics in one screen, review the timing draft, then add straight to your pack.")
             v.row("options", ui.Box { gap: 10.0 }) { mut v =>
-                btn(mut v, "import", "Import chart", .Go("Add songs"), true)
-                btn(mut v, "auto", "Auto chart", .Go("Auto chart"), false)
+                btn(mut v, "add-first", "Add song", .Go("Add song"), true)
+                btn(mut v, "download", "Find online", .Go("Download"), false)
             }
         }
     } else if matches.is_empty() { label(mut v, "none", "No matching songs.") }
@@ -294,11 +338,12 @@ fn manage(s: State, mut v: ui.View<Msg>) {
     }
     label(mut v, "id", "Song ID    /    ${f.id}")
     v.row("tabs", ui.Box { gap: 8.0 }) { mut v =>
-        btn(mut v, "details", "Details", .Media(false), !s.media)
-        btn(mut v, "media", "Cover, video & preview", .Media(true), s.media)
+        btn(mut v, "details", "Details", .EditTab("details"), s.edit_tab == "details")
+        btn(mut v, "media", "Cover, video & preview", .EditTab("media"), s.edit_tab == "media")
+        btn(mut v, "advanced", "Advanced", .EditTab("advanced"), s.edit_tab == "advanced")
     }
     v.col("editor", ui.Box { style: panel(mut v), gap: 15.0 }) { mut v =>
-        if s.media {
+        if s.edit_tab == "media" {
             label(mut v, "keep", "Leave fields blank to keep the current files.")
             if !f.remove_video {
                 file(mut v, "video", if s.has_video { "Replace background video" } else { "Add background video" }, f.video)
@@ -312,6 +357,53 @@ fn manage(s: State, mut v: ui.View<Msg>) {
             }
             label(mut v, "clip", "In-game menu preview · up to 30 seconds")
             input(mut v, "start", "New start time in seconds", f.start)
+        } else if s.edit_tab == "advanced" {
+            text(mut v, "adv-head", "Vocals & lyrics re-charting", 16.0, 0xe4d8ff, true)
+            label(mut v, "adv-about", "Rescan vocals from the packaged audio and/or fetch fresh synced lyrics without re-encoding audio or video.")
+            v.row("adv-meta", ui.Box { gap: 12.0 }) { mut v =>
+                v.col("adv-artist", ui.Box { gap: 6.0 }) { mut v =>
+                    label(mut v, "lbl", "Artist (used for online lyrics)")
+                    input(mut v, "artist", "Artist name", f.artist)
+                }
+                v.col("adv-title", ui.Box { gap: 6.0 }) { mut v =>
+                    label(mut v, "lbl", "Title (used for online lyrics)")
+                    input(mut v, "title", "Song title", f.title)
+                }
+            }
+            ui.kit.switch(mut v, "no_lyrics", "No on-screen lyrics (video already has lyrics)", f.no_lyrics, .Toggle("no_lyrics"), .Dark)
+            if !f.no_lyrics {
+                v.col("adv-lyrics", ui.Box { gap: 6.0 }) { mut v =>
+                    label(mut v, "lbl", "Synced lyrics    ·    Leave blank to auto-fetch across 17 free providers, or fetch/paste below")
+                    v.row("adv-lyrics-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        input(mut v, "lyrics", "Auto-fetch synced lyrics online, or paste LRC / plain lyrics", f.lyrics)
+                        btn(mut v, "fetch-song-lyrics", "Fetch online", .Do("song-lyrics"), false)
+                    }
+                }
+                if !s.lyric_source.is_empty() {
+                    v.row("adv-src-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        ui.kit.badge(mut v, "src-badge", s.lyric_source, .Ok, .Dark)
+                    }
+                }
+                if !f.credit.song.is_empty() {
+                    v.row("adv-credit", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        btn(mut v, "source", "Lyrics from Unison", .Do("credit-song"), false)
+                        btn(mut v, "curator", "Submitted by ${f.credit.name}", .Do("credit-curator"), false)
+                    }
+                }
+                ui.kit.switch(mut v, "romanize", "Romanize non-Latin lyrics locally", f.romanize, .Toggle("romanize"), .Dark)
+            }
+            ui.kit.switch(mut v, "isolate", "Separate vocals from backing track (recommended)", f.isolate, .Toggle("isolate"), .Dark)
+            if !s.config.autochart {
+                label(mut v, "no-models", "Vocal rescanning requires Auto chart models. Synced lyric resyncing still works.")
+            }
+            v.row("adv-actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                btn(mut v, "resync-lyrics", "Resync lyrics", .Do("resync-lyrics"), !s.config.autochart)
+                if s.config.autochart {
+                    btn(mut v, "rescan-vocals", "Rescan vocals", .Do("rescan-vocals"), false)
+                    btn(mut v, "rescan-both", "Rescan vocals & resync lyrics", .Do("rescan-both"), true)
+                }
+            }
+            label(mut v, "adv-hint", "Opens the editable timing draft before overwriting this song's packaged chart.")
         } else {
             label(mut v, "song", "Title")
             input(mut v, "title", "Song title", f.title)
@@ -333,41 +425,186 @@ fn manage(s: State, mut v: ui.View<Msg>) {
         }
     }
     v.row("actions", ui.Box { gap: 10.0 }) { mut v =>
-        btn(mut v, "save", "Save changes", .Do("edit"), true)
-        btn(mut v, "cancel", "Cancel", .Go("Songs"), false)
+        if s.edit_tab != "advanced" {
+            btn(mut v, "save", "Save changes", .Do("edit"), true)
+            btn(mut v, "cancel", "Cancel", .Go("Songs"), false)
+        } else {
+            btn(mut v, "cancel", "Back to songs", .Go("Songs"), false)
+        }
     }
 }
 
-fn review(s: State, mut v: ui.View<Msg>) {
+fn song_settings_section(s: State, mut v: ui.View<Msg>) {
     let f = s.form
-    text(mut v, "title", s.title, 18.0, 0xe4d8ff, true)
-    for i in 0..s.warnings.len() { label(mut v, "warning$i", s.warnings[i]) }
-    label(mut v, "id-label", "Song ID")
-    input(mut v, "id", "Unique song ID", f.id)
-    file(mut v, "audio", "Audio file", f.audio)
-    file(mut v, "cover", "Cover image (optional)    ·    Defaults to embedded artwork, then a video frame", f.cover)
-    file(mut v, "video", "Background video (optional)    ·    VP9 or H.264 MP4", f.video)
-    if !f.video.is_empty() {
-        label(mut v, "note", "Uses the separate audio above. Select Unset for a black background.")
+    let summary = if s.show_settings { "Hide song settings" } else { "Song settings  ·  ${f.genre} · ${f.difficulty} · ${f.gender} · ${f.theme}" }
+    btn(mut v, "toggle-settings", summary, .Toggle("show_settings"), false)
+    if !s.show_settings { return }
+    v.col("settings-panel", ui.Box { style: panel(mut v), gap: 12.0 }) { mut v =>
+        settings(f, mut v)
+        v.row("extras", ui.Box { gap: 12.0 }) { mut v =>
+            v.col("tp", ui.Box { gap: 6.0 }) { mut v =>
+                label(mut v, "lbl", "Pitch shift (semitones, auto if blank)")
+                input(mut v, "transpose", "Auto", f.transpose)
+            }
+            v.col("pv", ui.Box { gap: 6.0 }) { mut v =>
+                label(mut v, "lbl", "In-game preview start (seconds, auto if blank)")
+                input(mut v, "start", "Auto", f.start)
+            }
+        }
+        v.row("flags", ui.Box { gap: 16.0 }) { mut v =>
+            ui.kit.switch(mut v, "coop", "Co-op", f.coop, .Toggle("coop"), .Dark)
+            ui.kit.switch(mut v, "bonus", "Bonus notes", f.bonus, .Toggle("bonus"), .Dark)
+        }
     }
-    btn(mut v, "add", "Add song", .Do("add"), true)
-    ui.kit.divider_h(mut v, "divider", .Dark)
-    text(mut v, "settings", "Song settings", 18.0, 0xf6f5ff, true)
-    settings(f, mut v)
-    v.row("extras", ui.Box { gap: 15.0 }) { mut v =>
-        input(mut v, "transpose", "Pitch shift in semitones (auto)", f.transpose)
-        input(mut v, "start", "In-game preview start in seconds (auto)", f.start)
+}
+
+fn add_new_song(s: State, mut v: ui.View<Msg>) {
+    let f = s.form
+    v.col("media-card", ui.Box { style: panel(mut v), gap: 12.0 }) { mut v =>
+        text(mut v, "media-head", "1. Media", 16.0, 0xe4d8ff, true)
+        file(mut v, "audio", "Audio file    ·    FLAC, MP3, WAV, Ogg or M4A", f.audio)
+        file(mut v, "video", "Background video (optional)    ·    VP9 or H.264 MP4", f.video)
+        file(mut v, "cover", "Cover image (optional)    ·    Defaults to embedded artwork or a video frame", f.cover)
     }
-    ui.kit.switch(mut v, "coop", "Co-op", f.coop, .Toggle("coop"), .Dark)
-    ui.kit.switch(mut v, "bonus", "Bonus notes", f.bonus, .Toggle("bonus"), .Dark)
+    v.col("meta-card", ui.Box { style: panel(mut v), gap: 12.0 }) { mut v =>
+        text(mut v, "meta-head", "2. Song & lyrics", 16.0, 0xe4d8ff, true)
+        v.row("metadata", ui.Box { gap: 10.0 }) { mut v =>
+            v.col("artist-col", ui.Box { gap: 6.0 }) { mut v =>
+                label(mut v, "lbl", "Artist")
+                input(mut v, "artist", "Auto from tags or filename", f.artist)
+            }
+            v.col("title-col", ui.Box { gap: 6.0 }) { mut v =>
+                label(mut v, "lbl", "Title")
+                input(mut v, "title", "Auto from tags or filename", f.title)
+            }
+            v.col("id-col", ui.Box { w: .Fixed(190.0), gap: 6.0 }) { mut v =>
+                label(mut v, "lbl", "Song ID (auto)")
+                input(mut v, "id", "Auto from title", f.id)
+            }
+        }
+        ui.kit.switch(mut v, "no_lyrics", "No on-screen lyrics (video already has lyrics)", f.no_lyrics, .Toggle("no_lyrics"), .Dark)
+        if !f.no_lyrics {
+            v.col("lyrics-col", ui.Box { gap: 6.0 }) { mut v =>
+                label(mut v, "lbl", "Lyrics    ·    Auto-fetched across 17 free online providers (or paste lyrics / LRC)")
+                v.row("lyrics-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    input(mut v, "lyrics", "Auto-fetch online, or paste plain/LRC lyrics", f.lyrics)
+                    btn(mut v, "lookup", "Fetch online", .Do("lyrics"), false)
+                }
+            }
+            if !s.lyric_source.is_empty() {
+                v.row("src-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    ui.kit.badge(mut v, "src-badge", s.lyric_source, .Ok, .Dark)
+                }
+            }
+            if !f.credit.song.is_empty() {
+                v.row("credit", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    btn(mut v, "source", "Lyrics from Unison", .Do("credit-song"), false)
+                    btn(mut v, "curator", "Submitted by ${f.credit.name}", .Do("credit-curator"), false)
+                }
+            }
+            ui.kit.switch(mut v, "romanize", "Romanize non-Latin lyrics locally", f.romanize, .Toggle("romanize"), .Dark)
+        }
+        ui.kit.switch(mut v, "isolate", "Separate vocals from backing track (recommended)", f.isolate, .Toggle("isolate"), .Dark)
+    }
+    song_settings_section(s, mut v)
+    v.row("actions", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        btn(mut v, "create", "Generate lyrics & timing draft", .Do("autochart"), true)
+        if !f.video.is_empty() { label(mut v, "vid-hint", "Video encodes in parallel with audio & cover after draft review.") }
+    }
+}
+
+fn add_chart_file(s: State, mut v: ui.View<Msg>) {
+    let f = s.form
+    v.col("chart-card", ui.Box { style: panel(mut v), gap: 12.0 }) { mut v =>
+        file(mut v, "chart", "UltraStar chart (.txt)", f.chart)
+        if !f.chart.is_empty() && !s.chart_ready {
+            btn(mut v, "inspect", "Load chart details", .Do("inspect"), false)
+        }
+        if s.chart_ready {
+            text(mut v, "title", s.title, 18.0, 0xe4d8ff, true)
+            for i in 0..s.warnings.len() { label(mut v, "warning$i", s.warnings[i]) }
+            label(mut v, "id-label", "Song ID")
+            input(mut v, "id", "Unique song ID", f.id)
+            file(mut v, "audio", "Audio file", f.audio)
+            file(mut v, "cover", "Cover image (optional)", f.cover)
+            file(mut v, "video", "Background video (optional)    ·    VP9 or H.264 MP4", f.video)
+            ui.kit.switch(mut v, "no_lyrics", "No on-screen lyrics (video already has lyrics)", f.no_lyrics, .Toggle("no_lyrics"), .Dark)
+        }
+    }
+    if s.chart_ready {
+        song_settings_section(s, mut v)
+        btn(mut v, "add", "Add song to pack", .Do("add"), true)
+    } else {
+        label(mut v, "help", "Pick an UltraStar .txt file to review its audio, cover, video and settings right here.")
+    }
+}
+
+fn downloads(s: State, mut v: ui.View<Msg>) {
+    if !s.config.downloader || !s.config.ffmpeg {
+        label(mut v, "missing", "Downloads need yt-dlp, FFmpeg and FFprobe. Use the desktop build or see the setup guide.")
+        return
+    }
+    let youtube = s.form.provider == "youtube"
+    let direct = s.form.provider == "url"
+    let prov_idx = if direct { 2u64 } else if youtube { 0u64 } else { 1u64 }
+    label(mut v, "source", if direct {
+        "Download a direct HTTP/HTTPS audio or video file from your own NAS or server, or paste a public-domain Internet Archive URL."
+    } else if youtube {
+        "YouTube receives your search. Copy a video link or use its title and artist with a local recording."
+    } else {
+        "Internet Archive receives your search. Download only public domain or CC0 recordings you have permission to use."
+    })
+    ui.kit.segments(mut v, "provider", ["YouTube", "Internet Archive", "Direct URL"], prov_idx, 420.0, .Dark) { i =>
+        .Edit("provider", if i == 0 { "youtube" } else if i == 1 { "archive" } else { "url" })
+    }
+    v.row("find", ui.Box { gap: 10.0 }) { mut v =>
+        if direct {
+            input(mut v, "query", "http://nas.local/music/song.flac  or  https://archive.org/details/...", s.form.query)
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Do("download"))
+            btn(mut v, "download-url", "Download", .Do("download"), true)
+        } else {
+            input(mut v, "query", "Song title or artist", s.form.query)
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Do("search"))
+            btn(mut v, "search", "Search", .Do("search"), true)
+        }
+    }
+    if !youtube {
+        label(mut v, "files", "The SingPack Downloads folder beside your pack holds audio and any available artwork, video and timed lyrics.")
+    }
+    if !youtube && s.config.autochart {
+        v.row("options", ui.Box { gap: 12.0 }) { mut v =>
+            ui.kit.switch(mut v, "romanize", "Romanize draft lyrics", s.form.romanize, .Toggle("romanize"), .Dark)
+            ui.kit.switch(mut v, "no_lyrics", "No on-screen lyrics", s.form.no_lyrics, .Toggle("no_lyrics"), .Dark)
+        }
+        label(mut v, "draft", "Downloads audio, video & cover, then generates your draft with 17 free online lyrics providers.")
+    } else if !youtube {
+        label(mut v, "draft", "Auto chart is unavailable. You can still download the files.")
+    }
+    let row = v.style(ui.Style { radius: 9.0, bg: .Some(rgb(0x1c1f2e)), pad: ui.Insets.xy(14.0, 12.0) })
+    pages(mut v, s.page, s.results.len())
+    for i in (s.page*30)..std.num.min((s.page+1)*30, s.results.len()) {
+        let item = s.results[i]
+        v.row_ix(i, ui.Box { style: row, align: .Center, gap: 10.0 }) { mut v =>
+            v.col("recording", ui.Box { gap: 4.0 }) { mut v =>
+                text(mut v, "title", item.title, 16.0, 0xf5f5ff, true)
+                label(mut v, "details", item.details)
+            }
+            if youtube {
+                btn(mut v, "use", "Use with local audio", .LocalAudio(i), false)
+                v.describe_label("Use with local audio · ${item.title} · ${item.details}")
+                btn(mut v, "copy", "Copy link", .CopyLink(i), false)
+                v.describe_label("Copy YouTube link · ${item.title} · ${item.details}")
+            } else if !item.source.is_empty() {
+                btn(mut v, "download", "Download", .Download(i), false)
+                v.describe_label("Download · ${item.title} · ${item.details}")
+            }
+        }
+    }
 }
 
 fn body(s: State, mut v: ui.View<Msg>) {
-    if (s.screen == "Auto chart" || s.screen == "Edit draft") && !s.form.credit.song.is_empty() {
-        v.row("credit", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            btn(mut v, "source", "Lyrics from Unison", .Do("credit-song"), false)
-            btn(mut v, "curator", "Submitted by ${s.form.credit.name}", .Do("credit-curator"), false)
-        }
+    if (s.screen == "Add song" || s.screen == "Lyrics & timing draft") && !s.download_status.is_empty() {
+        label(mut v, "download-status", s.download_status)
     }
     match s.screen {
         "Workspace" => workspace(s, mut v)
@@ -383,46 +620,29 @@ fn body(s: State, mut v: ui.View<Msg>) {
         "Songs" => songs(s, mut v)
         "Edit song" | "Delete song" => manage(s, mut v)
         "Song preview" => player(s, mut v)
-        "Add songs" | "Auto chart" | "Library" => {
+        "Add song" => {
             v.row("tabs", ui.Box { gap: 8.0 }) { mut v =>
-                btn(mut v, "single", "Chart", .Go("Add songs"), s.screen == "Add songs")
-                btn(mut v, "auto", "Auto chart", .Go("Auto chart"), s.screen == "Auto chart")
-                btn(mut v, "batch", "Library", .Go("Library"), s.screen == "Library")
+                btn(mut v, "mode-new", "New song", .Edit("add_mode", "new"), s.form.add_mode == "new")
+                btn(mut v, "mode-chart", "Import .txt", .Edit("add_mode", "chart"), s.form.add_mode == "chart")
+                btn(mut v, "mode-lib", "Library", .Edit("add_mode", "library"), s.form.add_mode == "library")
+                btn(mut v, "mode-dl", "Find online", .Edit("add_mode", "download"), s.form.add_mode == "download")
             }
-            if s.screen == "Auto chart" {
-                file(mut v, "audio", "Recording    ·    FLAC, MP3, WAV, Ogg or M4A", s.form.audio)
-                ui.kit.switch(mut v, "isolate", "Separate vocals from the backing track", s.form.isolate, .Toggle("isolate"), .Dark)
-                v.row("metadata", ui.Box { gap: 10.0 }) { mut v =>
-                    input(mut v, "artist", "Artist (auto from tags or filename)", s.form.artist)
-                    input(mut v, "title", "Title (auto from tags or filename)", s.form.title)
+            match s.form.add_mode {
+                "download" => downloads(s, mut v)
+                "chart" => add_chart_file(s, mut v)
+                "library" => {
+                    file(mut v, "location", "Library folder", s.form.location)
+                    label(mut v, "help", "One folder per song. Duet charts marked [MULTI] take priority.")
+                    btn(mut v, "scan", "Scan library", .Do("library"), true)
                 }
-                input(mut v, "lyrics", "Paste lyrics or LRC, or use a matching .lrc file, embedded lyrics or transcription", s.form.lyrics)
-                ui.kit.switch(mut v, "romanize", "Romanize lyrics locally in the draft", s.form.romanize, .Toggle("romanize"), .Dark)
-                ui.kit.switch(mut v, "online", "Search online if local lyrics or transcription fall short", s.form.online, .Toggle("online"), .Dark)
-                ui.kit.switch(mut v, "extra", "Include Unison and lyrics.ovh in online searches", s.form.extra_sources, .Toggle("extra_sources"), .Dark)
-                label(mut v, "privacy", if s.form.extra_sources { "Providers receive artist and title. Unison also receives duration. Audio stays local." }
-                      else { "LRCLIB receives only artist and title. Audio stays local." })
-                v.row("actions", ui.Box { gap: 10.0 }) { mut v =>
-                    btn(mut v, "create", "Generate draft", .Do("autochart"), true)
-                    if s.form.lyrics.is_empty() { btn(mut v, "lookup", "Find lyrics online", .Do("lyrics"), false) }
-                }
-                label(mut v, "tip", "Check pitch, timing and words in the draft. Add a background video after saving.")
-            } else if s.screen == "Library" {
-                file(mut v, "location", "Library folder", s.form.location)
-                label(mut v, "help", "One folder per song. Duet charts marked [MULTI] take priority.")
-                btn(mut v, "scan", "Scan library", .Do("library"), true)
-            } else {
-                file(mut v, "chart", "UltraStar chart (.txt)", s.form.chart)
-                label(mut v, "help", "Review the audio, cover and video from your chart or select them manually.")
-                btn(mut v, "review", "Review song", .Do("inspect"), true)
+                _ => add_new_song(s, mut v)
             }
         }
-        "Review song" => review(s, mut v)
-        "Edit draft" => draft(s, mut v)
+        "Lyrics & timing draft" => draft(s, mut v)
         "Review library" => {
             label(mut v, "count", "${s.charts.len()} charts found · ${s.skipped.len()} folders skipped")
             ui.kit.switch(mut v, "videos", "Include local videos named by #VIDEO", s.form.videos, .Toggle("videos"), .Dark)
-            if !s.charts.is_empty() { btn(mut v, "import", "Import songs", .Do("batch"), true) }
+            if !s.charts.is_empty() { btn(mut v, "import", "Import songs", .Do("batch-all"), true) }
             for i in 0..s.charts.len() { label(mut v, "chart$i", s.charts[i]) }
         }
         "Import results" => {

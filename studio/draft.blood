@@ -6,18 +6,56 @@ fn draft(s: State, mut v: ui.View<Msg>) {
     let page = std.num.min(s.page, (count - 1) / 20)
     let first = page * 20
     let end = std.num.min(first + 20, count)
+    let f = s.form
 
-    file(mut v, "reference", "Reference chart (.txt, optional)", s.form.reference)
-    if s.form.reference != "" {
+    v.col("draft-summary", ui.Box { style: panel(mut v), gap: 10.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            let title_str = if f.artist.is_empty() && f.title.is_empty() { "Untitled draft" } else { "${f.artist}   /   ${f.title}" }
+            text(mut v, "track", title_str, 17.0, 0xf5f5ff, true)
+            if !s.lyric_source.is_empty() && !f.no_lyrics {
+                ui.kit.badge(mut v, "src-badge", s.lyric_source, .Ok, .Dark)
+            }
+            if f.no_lyrics {
+                ui.kit.badge(mut v, "nl-badge", "No lyrics", .Warn, .Dark)
+            }
+        }
+        let meta_txt = if s.editing_draft {
+            "Editing packaged chart  ·  ID ${f.id}  ·  Audio & video stay unchanged"
+        } else {
+            let vid_txt = if f.video.is_empty() { "No video (black)" } else { "Video attached" }
+            let cov_txt = if f.cover.is_empty() { "Auto cover" } else { "Cover attached" }
+            let id_txt = if f.id.is_empty() { "ID auto" } else { "ID ${f.id}" }
+            "$id_txt  ·  $vid_txt  ·  $cov_txt  ·  ${f.genre} · ${f.difficulty}"
+        }
+        label(mut v, "meta", meta_txt)
+        if !f.credit.song.is_empty() && !f.no_lyrics {
+            v.row("credit", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                btn(mut v, "source", "Lyrics from Unison", .Do("credit-song"), false)
+                btn(mut v, "curator", "Submitted by ${f.credit.name}", .Do("credit-curator"), false)
+            }
+        }
+        ui.kit.switch(mut v, "no_lyrics", "No on-screen lyrics (video already has lyrics)", f.no_lyrics, .Toggle("no_lyrics"), .Dark)
+    }
+
+    v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        btn(mut v, "retry", if s.editing_draft { "Back to edit" } else { "Back to setup" }, .Retry, false)
+        if f.reference != "" { btn(mut v, "compare", "Compare notes", .Do("compare"), false) }
+        v.space()
+        if s.editing_draft {
+            btn(mut v, "commit", "Save chart to pack", .Do("save-song-chart"), true)
+        } else {
+            btn(mut v, "commit", "Add song to pack", .Do("commit-draft"), true)
+        }
+    }
+    file(mut v, "reference", "Reference chart (.txt, optional)", f.reference)
+    if f.reference != "" {
         label(mut v, "match", "Notes match when pitch is identical and both ends are within 50 ms. Lyrics are ignored.")
     }
-    v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        if s.form.reference != "" { btn(mut v, "compare", "Compare notes", .Do("compare"), false) }
-        btn(mut v, "retry", "Edit inputs", .Retry, false)
-        v.space()
-        btn(mut v, "save", "Save chart & continue", .Do("save-chart"), true)
-    }
-    label(mut v, "guide", "Check timing, pitch and words. A ~ holds the previous syllable. Keep the #MP3 filename unchanged.")
+    label(mut v, "guide", if s.editing_draft {
+        "Check timing, pitch and words. A ~ holds the previous syllable. Only the packaged chart and beats are updated."
+    } else {
+        "Check timing, pitch and words. A ~ holds the previous syllable. Keep the #MP3 filename unchanged."
+    })
     v.row("pages", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         label(mut v, "range", "Lines ${first + 1}–${end} of ${count}")
         v.space()

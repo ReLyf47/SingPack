@@ -18,7 +18,7 @@ jobs:
     steps:
       - name: Install build tools
         run: |
-          pacman -Syu --needed --noconfirm git uv unzip dotnet-sdk-10.0 cmake ninja nasm musl \
+          pacman -Syu --needed --noconfirm git patch uv unzip dotnet-sdk-10.0 cmake ninja nasm musl \
             mingw-w64-gcc clang lld wayland wayland-protocols libxkbcommon libxcb freetype2 \
             harfbuzz fontconfig wine imagemagick librsvg msitools xorg-server-xvfb xorg-xauth
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,7 +28,7 @@ jobs:
         run: |
           uv venv --python 3.12 --seed build/venv
           build/venv/bin/python -m pip install numpy==2.2.6 sherpa-onnx==2.0.4 pyinstaller==6.22.3 \
-            sen-romanizer==0.1.0 uroman==1.3.1.1 regex==2025.11.3
+            sen-romanizer==0.1.0 uroman==1.3.1.1 regex==2025.11.3 yt-dlp==2026.12.12
           echo "$PWD/build/venv/bin" >> "$GITHUB_PATH"
           curl -fsSL --retry 4 https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz -o build/blood.tar.gz
           echo '48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  build/blood.tar.gz' | sha256sum -c -
@@ -45,6 +45,8 @@ jobs:
           bash scripts/ffmpeg.sh windows
           bash scripts/ui.sh
           bash scripts/ui-windows.sh
+      - name: Check search and download offline
+        run: python -m unittest test_downloader test_lyrics test_autochart test_studio
       - name: Check lyric sources and romanization offline
         run: |
           python - <<'PY'
@@ -52,14 +54,7 @@ jobs:
           import autochart
           from romanize import romanize
 
-          plain = dict(artistName="CI", trackName="Check", duration=3, plainLyrics="Plain")
           timed = "[00:00.50]안녕\n[00:02.00]Café"
-          with patch("autochart.lyric_request", return_value=[plain, dict(plain, syncedLyrics=timed)]) as request:
-              assert autochart.search_lyrics("CI", "Check", 3, extra=True)["lyrics"] == timed
-              assert request.call_count == 1
-          with patch("autochart.lyric_request", side_effect=[[], None, {"lyrics": "Example"}]) as request:
-              assert autochart.search_lyrics("CI", "Check", 3, extra=True)["lyrics"] == "Example"
-              assert [call.args[0] for call in request.call_args_list] == ["LRCLIB", "Unison", "lyrics.ovh"]
           notes = autochart.align([[0, 300, 60]], [], timed, romanized=True)
           assert [(s, w) for s, _, _, w in notes if w != "♪"] == [(50, "annyeong"), (200, "Café")]
           assert romanize("日本語 です") == "nihongo desu"
@@ -154,6 +149,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum -c SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "SingPack $GITHUB_REF_NAME" --generate-notes \
-            SingPack-Linux-x64 SingPack-Windows-x64.{exe,msi} SHA256SUMS
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
+              SingPack-Linux-x64 SingPack-Windows-x64.{exe,msi} SHA256SUMS
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "SingPack $GITHUB_REF_NAME" --generate-notes \
+              SingPack-Linux-x64 SingPack-Windows-x64.{exe,msi} SHA256SUMS
+          fi

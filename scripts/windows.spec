@@ -13,6 +13,7 @@ for item in ("LEGAL.md", "LICENSE", "docs/USAGE.md", "docs/PACKAGING.md", "docs/
 tools = root / "build/tools/windows"
 datas.extend([
     (str(Path(sysconfig.get_path("stdlib")).parent / "LICENSE.txt"), "licenses/python"),
+    (str(next(site.glob("yt_dlp-*.dist-info/licenses/LICENSE"))), "licenses/yt-dlp"),
     (str(next(site.glob("pyinstaller-*.dist-info/licenses/COPYING.txt"))), "licenses/pyinstaller")
 ])
 

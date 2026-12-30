@@ -24,6 +24,7 @@ from audio, preview the lyrics and pitch bars, then build and validate a DLC pac
 | --- | --- |
 | UltraStar `.txt` chart | Converts lyrics and notes, preserves duet parts and adjusts the singing range by whole octaves. |
 | FLAC, MP3, WAV, Ogg or M4A | **Auto chart** estimates a single vocal melody and creates an editable UltraStar draft. |
+| A title or artist | [**Download**](docs/DESKTOP.md#find-a-song) lets you copy a YouTube link, use a result with local audio, or download a CC0 or public-domain recording from Internet Archive. |
 | A folder of songs | **Library** imports one song per subfolder and prefers a `[MULTI]` duet chart when present. |
 | VP9 or H.264 video in MP4 | Converts the picture to Bink 2 at 720p and 25 fps. The selected audio supplies the soundtrack. |
 | An extracted DLC pack | Adds songs alongside the existing catalog. Duplicate song IDs require a new ID before import. |
@@ -40,7 +41,7 @@ in `dist/` on an x86-64 Linux build host.
 | Windows 10/11 x64 | `SingPack-Windows-x64.msi` or `SingPack-Windows-x64.exe` |
 | Linux x86-64 | `SingPack-Linux-x64` |
 
-The desktop builds include Python, the [Mobipeg](https://github.com/quatric/mobipeg)
+The desktop builds include Python, [yt-dlp](https://github.com/yt-dlp/yt-dlp), the [Mobipeg](https://github.com/quatric/mobipeg)
 fork of FFmpeg and FFprobe, the chart models and LibOrbisPkg PkgTool.
 On Linux run `chmod +x SingPack-Linux-x64` before first launch. Video works without Wine.
 
@@ -48,38 +49,35 @@ On Linux run `chmod +x SingPack-Linux-x64` before first launch. Video works with
 
 1. Choose **New pack** for an empty catalog, or **Open pack** to keep songs
    from an [extracted DLC](docs/PACKAGING.md). Keep source files outside the pack.
-2. Under **Add songs**, choose **Chart**, **Auto chart** or **Library**.
-   For a generated draft, check the words, pitch and timing before selecting
-   **Save chart & continue**.
-3. In **Review song**, confirm the audio, cover, video and in-game preview start.
-   Choose **Unset** to clear optional files, including those supplied by the chart.
-   Leaving video empty gives a black background. Click **Add song**.
-4. Click **Preview** to play the full song from the beginning with its packaged
-   video, highlighted syllables, duet parts and gold bonus notes. The game's
-   song menu still uses a separate clip of up to 30 seconds.
-   Use **Edit** to change [song details, cover, video or menu preview](docs/DESKTOP.md#managing-songs).
-   **Delete** asks for confirmation before removing the song from the pack.
-5. Open **Check & build** and resolve any missing required files. **Build PKG**
-   refreshes `Project.gp4`, creates a new output folder beside your pack and
-   validates the package. Follow the [installation guide](docs/PACKAGING.md)
-   for a compatible PS4 running GoldHEN.
+2. Open **Add song** — one compact screen with your audio, optional background
+   video, cover image, metadata, lyricsless toggle, and collapsible song settings.
+   Modes **Import .txt**, **Library** (parallel audio import), and **Find online**
+   sit in the same tab strip.
+3. Click **Generate lyrics & timing draft** to run parallel vocal separation,
+   multi-cue vocal activity filtering, and forced online lookup across 17 free
+   lyrics providers (word-synced TTML/Lrcmux/QRC/YRC/richSync, line-synced LRC,
+   and plain fallback), or toggle **No on-screen lyrics** when your video already
+   has burned-in lyrics.
+4. Review or tweak the **Lyrics & timing draft**, then click **Add song to pack**.
+   Video encodes in parallel across CPU cores alongside audio, cover, and chart
+   generation with a live progress bar (percentage, FPS, and ETA) and refreshes
+   `Project.gp4` automatically.
+5. Click **Preview** to play the full song with its packaged video, highlighted
+   syllables, duet parts and gold bonus notes. Open **Check & build** and click
+   **Build PKG** to validate and package the DLC with live progress.
 
 ### Auto chart and lyrics
 
 Choose one recording up to 20 minutes long. Keep vocal separation on for a
-full mix, or turn it off for an isolated vocal. Paste lyrics in singing order
-to supply your own words. You can compare the draft’s pitch and timing with a
-reference chart using [note F1](docs/DESKTOP.md#what-accuracy-means).
-
-Auto chart also reads matching `.lrc` files and embedded lyrics. **Romanize**
-writes a draft in Latin letters locally. The recording stays on your computer.
-**Online fallback is on by default.** If no lyrics are available and transcription
-falls short, SingPack sends artist and title to LRCLIB. You can opt into Unison
-and lyrics.ovh as extra sources, or turn off automatic searches. See
-[Lyrics and romanization](docs/DESKTOP.md#lyrics-and-romanization). In an UltraStar draft,
-`~` holds the previous syllable over another pitch. The preview and exported
-lyric line display that syllable once. If a draft has no words, use **Edit inputs**
-to supply them before saving.
+full mix, or turn it off for an isolated vocal. SingPack runs Spleeter in
+parallel overlapping chunks while simultaneously searching 17 free zero-key
+online lyrics providers (including BetterLyrics, lrc.red, Binimum, Lrcmux,
+Unison, SimpMusic, LRCLIB, NetEase, KuGou, Megalobiz, PetitLyrics, Genius,
+lyrics.ovh, ChartLyrics, and Lyrist). Synced lyrics gate out intros, solos, and
+outros so non-vocal sections are never charted as lyrics. Turn on **No on-screen
+lyrics** (or pass `--no-lyrics` on the CLI) for videos that already show lyrics.
+**Romanize** writes a draft in Latin letters locally. See
+[Lyrics and romanization](docs/DESKTOP.md#lyrics-and-romanization).
 
 ## Command line
 

@@ -12,6 +12,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import letssing as core
@@ -34,18 +37,19 @@ MODELS = TOOLS / "models"
 PKG = TOOLS / "pkgtool" / ("PkgTool.exe" if os.name == "nt" else "PkgTool.Core")
 if not PKG.is_file():
     PKG = shutil.which("PkgTool.Core") or shutil.which("PkgTool")
-MEDIA = {"chart": ".txt", "audio": ".mp3 .ogg .flac .wav .aac .m4a .opus .wma .mp4",
+AUDIO_EXTS = (".mp3", ".ogg", ".flac", ".wav", ".aac", ".m4a", ".opus", ".wma")
+MEDIA = {"chart": ".txt", "audio": " ".join(AUDIO_EXTS),
          "video": ".mp4 .m4v .mov .mkv .webm",
          "cover": ".jpg .jpeg .png .bmp .webp .avif"}
 
 
 
-def run(*args):
+def run(*args, progress=None):
     """Use the same parser, defaults and diagnostics as the command line."""
     stdout, stderr = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
         try:
-            result = core.main([str(arg) for arg in args])
+            result = core.main([str(arg) for arg in args], progress=progress)
         except SystemExit as exc:
             raise ValueError(stderr.getvalue().strip().splitlines()[-1]) from exc
     output = stdout.getvalue().strip()
@@ -54,13 +58,21 @@ def run(*args):
     return output
 
 
-def auto_chart(action, data):
+def probe_audio(data):
+    import autochart
     audio = Path(data["audio"]).expanduser().resolve(strict=True)
-    if not audio.is_file() or audio.is_relative_to(Path(data["pack"]).expanduser().resolve()):
-        raise ValueError("Choose a local audio file outside your pack.")
-    if action == "lyrics":
-        import autochart
-        return autochart.lookup(audio, data)
+    if not audio.is_file():
+        raise ValueError("Choose a local audio file.")
+    tags = autochart.audio_tags(audio)
+    artist, title, _duration = autochart.track_info(audio, {}, tags)
+    try:
+        song_id = core.song_id_from_title(core.clean_title(title)) if title else ""
+    except core.BuildError:
+        song_id = ""
+    return {"artist": artist, "title": title, "id": song_id}
+
+
+def auto_chart(action, data, progress=None):
     if action == "compare":
         import autochart
         reference = Path(data["reference"]).expanduser().resolve(strict=True)
@@ -71,6 +83,12 @@ def auto_chart(action, data):
             draft.write_text(data["text"], encoding="utf-8")
             return autochart.compare(autochart.events(core.parse_ultrastar(draft)),
                                      autochart.events(core.parse_ultrastar(reference)))
+    audio = Path(data["audio"]).expanduser().resolve(strict=True)
+    if not audio.is_file() or audio.is_relative_to(Path(data["pack"]).expanduser().resolve()):
+        raise ValueError("Choose a local audio file outside your pack.")
+    if action == "lyrics":
+        import autochart
+        return autochart.lookup(audio, data, progress=progress)
     if action == "autochart":
         try:
             import autochart
@@ -79,16 +97,18 @@ def auto_chart(action, data):
             raise ValueError("Auto chart needs the desktop build or the optional chart dependencies.") from exc
         if data.get("isolate", True) and not all((MODELS / f).is_file() for f in autochart.MODELS[:2]):
             raise ValueError("Missing chart models. Run scripts/models.py or use the desktop build.")
-        return autochart.generate(audio, MODELS, data)
-    if audio.suffix.lower() not in (".mp3", ".wav", ".flac", ".m4a", ".ogg"):
+        result = autochart.generate(audio, MODELS, data, progress=progress)
+        if data.get("source"):
+            for key in ("cover", "video"):
+                if data.get(key):
+                    asset = Path(data[key]).resolve(strict=True)
+                    if asset.parent != audio.parent or len(asset.name.splitlines()) != 1:
+                        raise ValueError("Keep downloaded media beside the recording.")
+                    result["chart"] = f"#{key.upper()}:{asset.name}\n" + result["chart"]
+        return result
+    if audio.suffix.lower() not in AUDIO_EXTS:
         raise ValueError("Invalid source audio file.")
-    chart = audio.with_name(audio.stem + " [Auto].txt")
-    for number in range(2, 1000):
-        if not chart.exists():
-            break
-        chart = audio.with_name(f"{audio.stem} [Auto {number}].txt")
-    with chart.open("x", encoding="utf-8") as handle:
-        handle.write(data["text"])
+    chart = _save_chart_file(audio, data["text"])
     try:
         info = inspect_chart(chart, {})
         if info["audio"] != str(audio):
@@ -99,14 +119,41 @@ def auto_chart(action, data):
     return {"chart": str(chart), "song": info}
 
 
-def browse(folder, kind):
-    folder = folder.expanduser().resolve(strict=True)
+def _save_chart_file(audio: Path, text: str) -> Path:
+    chart = audio.with_name(audio.stem + " [Auto].txt")
+    for number in range(2, 1000):
+        if not chart.exists():
+            break
+        chart = audio.with_name(f"{audio.stem} [Auto {number}].txt")
+    with chart.open("x", encoding="utf-8") as handle:
+        handle.write(text)
+    return chart
+
+
+def browse(folder, kind, *, fallback=False):
+    target = folder.expanduser()
+    if fallback:
+        if target.is_file():
+            target = target.parent
+        while not target.is_dir():
+            parent = target.parent
+            if parent == target:
+                target = Path.home()
+                break
+            target = parent
+    folder = target.resolve(strict=True)
+    if not folder.is_dir():
+        if fallback:
+            folder = folder.parent
+        else:
+            raise ValueError("Choose a folder path.")
     entries = []
+    allowed = set(MEDIA.get(kind, "").split())
     for file in folder.iterdir():
         if file.name.startswith("."):
             continue
         directory = file.is_dir()
-        if directory or (file.suffix.lower() in MEDIA.get(kind, "").split() and file.is_file()):
+        if directory or (file.suffix.lower() in allowed and file.is_file()):
             entries.append({"name": file.name, "path": str(file), "folder": directory})
     entries.sort(key=lambda e: (not e["folder"], e["name"].casefold()))
     return {"path": str(folder), "parent": str(folder.parent), "entries": entries}
@@ -172,7 +219,7 @@ def preview_start(value, audio):
     return start
 
 
-def add_song(pack, songs, data):
+def add_song(pack, songs, data, progress=None, *, refresh_gp4=True):
     chart = Path(data["chart"]).expanduser().resolve()
     info = inspect_chart(chart, data, adding=True)
     if any(Path(source).is_relative_to(pack) for source in (chart, info["audio"], info["cover"], info["video"]) if source):
@@ -201,18 +248,116 @@ def add_song(pack, songs, data):
         args.append("--coop")
     if data.get("no-bonus-notes"):
         args.append("--no-bonus-notes")
+    if data.get("no_lyrics"):
+        args.append("--no-lyrics")
     try:
-        log = run(*args)
+        log = run(*args, progress=progress)
     except core.BuildError as exc:
         raise core.BuildError(f"{exc}\nCheck the pack for partial files before packaging.") from exc
+    if not refresh_gp4:
+        return {"log": log, "id": song_id, "video": info["video"]}
     try:
+        if progress:
+            progress(0.98, "Updating Project.gp4", song_id)
         project = run("gp4", pack)
     except (OSError, core.BuildError) as exc:
         raise core.BuildError(f"Song saved. Refresh Project.gp4 before packaging.\n{exc}") from exc
+    if progress:
+        progress(1.0, "Song added", song_id)
     return {"log": log + "\n" + project, "id": song_id, "video": info["video"]}
 
 
-def edit_song(pack, song, data, files, work):
+def commit_draft(pack, songs, data, progress=None):
+    """Validate, save draft beside audio, encode media and add directly to the pack."""
+    audio = Path(data["audio"]).expanduser().resolve(strict=True)
+    if not audio.is_file() or audio.is_relative_to(pack):
+        raise ValueError("Choose a local audio file outside your pack.")
+    if audio.suffix.lower() not in AUDIO_EXTS:
+        raise ValueError("Invalid source audio file.")
+    # Pre-validate the draft text before saving a file beside the audio.
+    with tempfile.TemporaryDirectory() as folder:
+        probe_chart = Path(folder) / "draft.txt"
+        probe_chart.write_text(data["text"], encoding="utf-8")
+        info = inspect_chart(probe_chart, {"audio": str(audio),
+                                           "cover": data.get("cover", ""),
+                                           "video": data.get("video", "")}, adding=True)
+        parsed = core.parse_ultrastar(probe_chart)
+        mp3_tag = parsed["tags"].get("MP3", "")
+        if not mp3_tag or (audio.parent / mp3_tag).resolve() != audio:
+            raise ValueError("Keep the original #MP3 filename in your draft.")
+    song_id = (data.get("id") or "").strip() or info["id"]
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", song_id):
+        raise ValueError("Use letters A–Z, numbers, underscores or hyphens for the song ID.")
+    if any(s["id"].casefold() == song_id.casefold() for s in songs):
+        raise ValueError(f"{song_id} is in use. Choose a different song ID.")
+    for src_val in (info["audio"], info["cover"], info["video"]):
+        if src_val and Path(src_val).is_relative_to(pack):
+            raise ValueError("Move source files outside the pack. Its entire folder goes into Project.gp4.")
+    if data.get("preview-start") not in ("", None):
+        preview_start(data["preview-start"], audio)
+
+    chart = _save_chart_file(audio, data["text"])
+    song_data = dict(data, chart=str(chart), id=song_id,
+                     audio=info["audio"], cover=info["cover"], video=info["video"])
+    try:
+        return add_song(pack, songs, song_data, progress=progress)
+    except Exception:
+        chart.unlink(missing_ok=True)
+        raise
+
+
+def batch_all(pack, songs, data, progress=None):
+    """Import a library folder concurrently when audio-only, refreshing GP4 once."""
+    charts = list(data.get("charts") or [])
+    if not charts:
+        raise ValueError("No charts selected to import.")
+    videos = bool(data.get("videos", False))
+    total = len(charts)
+    workers = 1 if videos else min(4, max(1, os.cpu_count() or 2), total)
+    lock = threading.Lock()
+    done = [0]
+    issues = []
+
+    def import_one(chart_path):
+        song = {"pack": str(pack), "chart": chart_path}
+        if not videos:
+            song["video"] = ""
+        try:
+            def sub_prog(v, st="", det=""):
+                if not progress:
+                    return
+                with lock:
+                    overall = min(0.95, (done[0] + v) / total)
+                    progress(overall, f"Importing {min(total, done[0] + 1)} of {total}",
+                             f"{Path(chart_path).name}" + (f" · {det}" if det else ""))
+            add_song(pack, songs, song, progress=sub_prog, refresh_gp4=False)
+        except Exception as exc:
+            with lock:
+                issues.append(f"{chart_path} · {exc}")
+        finally:
+            with lock:
+                done[0] += 1
+                if progress:
+                    progress(min(0.95, done[0] / total), f"Importing {done[0]} of {total}",
+                             Path(chart_path).name)
+
+    if progress:
+        progress(0.02, f"Importing 1 of {total}", f"{workers} worker(s)")
+    if workers == 1:
+        for ch in charts:
+            import_one(ch)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(import_one, charts))
+    if progress:
+        progress(0.97, "Updating Project.gp4", f"{total - len(issues)} imported")
+    run("gp4", pack)
+    if progress:
+        progress(1.0, "Import complete", f"{total - len(issues)} imported · {len(issues)} failed")
+    return {"issues": issues, "batch": total}
+
+
+def edit_song(pack, song, data, files, work, progress=None):
     for key in ("title", "artist"):
         value = data.get(key, song[key]).strip()
         if not value:
@@ -235,6 +380,8 @@ def edit_song(pack, song, data, files, work):
     changes = {}
     audio = files["audio"]
     if data.get("start") not in ("", None):
+        if progress:
+            progress(0.10, "Updating preview clip", "")
         start = preview_start(data["start"], audio)
         clip = work / "preview.ogg"
         core.encode_preview(core.require_ffmpeg(), audio, clip, start)
@@ -251,20 +398,26 @@ def edit_song(pack, song, data, files, work):
             raise ValueError("Bink 2 is unavailable. Use the bundled FFmpeg or unset the video.")
         video = work / "Songs/videos/video.bk2"
         video.parent.mkdir(parents=True)
-        core.write_video(BINK, BINK, sources["video"], video, core.probe_duration(audio))
+        core.write_video(
+            BINK, BINK, sources["video"], video, core.probe_duration(audio),
+            progress=(lambda v, st, det="": progress(0.15 + 0.72 * v, st, det)) if progress else None,
+        )
         changes[files["videos"]] = video
     elif data.get("remove_video"):
         changes[files["videos"]] = None
     cover = work / "cover.png"
     auto = data.get("auto_cover") or not files["covers"].is_file()
     if "video" in sources and "cover" not in sources and not auto:
-        # Replace only an exact match for the default placeholder on older imports.
         core.placeholder_cover(BINK, cover)
         auto = filecmp.cmp(cover, files["covers"], shallow=False)
     if "cover" in sources:
+        if progress:
+            progress(0.90, "Updating cover image", "")
         core.encode_cover(core.require_ffmpeg(), sources["cover"], cover)
         changes[files["covers"]] = cover
     elif auto:
+        if progress:
+            progress(0.90, "Extracting cover image", "")
         source = sources.get("video", files["videos"])
         if data.get("remove_video") or not source.is_file():
             source = None
@@ -275,7 +428,156 @@ def edit_song(pack, song, data, files, work):
     return changes
 
 
-def change_song(pack, catalog, data, *, delete):
+def _pack_song_audio(pack: Path, songs: list[dict], song_id: str) -> tuple[dict, Path]:
+    matches = [s for s in songs if s["id"].casefold() == song_id.casefold()]
+    if len(matches) != 1 or matches[0]["id"] != song_id:
+        raise ValueError("Choose a song with a unique ID from this pack.")
+    audio = (pack / "Songs" / "audio" / f"{song_id}.ogg").resolve()
+    if not audio.is_file() or not audio.is_relative_to(pack):
+        raise ValueError("The song's packaged audio file is missing.")
+    return matches[0], audio
+
+
+def _read_existing_language(vxla_path: Path) -> str:
+    import xml.etree.ElementTree as ET
+    try:
+        doc = ET.parse(vxla_path)
+        item = doc.find("./IntervalLayer[@name='language']/Interval")
+        if item is not None and item.get("value"):
+            return item.get("value").strip().lower()
+    except (OSError, ET.ParseError):
+        pass
+    return "english"
+
+
+def rescan_or_resync_song(pack: Path, songs: list[dict], action: str, data: dict, progress=None) -> dict:
+    """Fetch synced lyrics, rescan vocals, and/or resync lyrics on an already-packaged song."""
+    import autochart
+    song, audio = _pack_song_audio(pack, songs, data["id"])
+    artist = (data.get("artist") or "").strip() or song.get("artist", "")
+    title = (data.get("title") or "").strip() or song.get("title", "")
+    opts = dict(data, artist=artist, title=title, audio=str(audio))
+
+    if action == "song-lyrics":
+        return autochart.lookup(audio, opts, progress=progress)
+
+    duration_ms = round(1000 * core.probe_duration(audio))
+    if action == "resync-lyrics":
+        if progress:
+            progress(0.04, "Reading existing vocal chart", song["id"])
+        existing_notes, _existing_lrc, bpm = autochart.extract_pack_chart(pack, song["id"], duration_ms)
+        return autochart.resync_lyrics(audio, existing_notes, bpm, MODELS, opts, progress=progress)
+
+    try:
+        import sherpa_onnx  # noqa: F401
+    except ImportError as exc:
+        raise ValueError("Vocal rescanning needs the desktop build or the optional chart dependencies.") from exc
+    if opts.get("isolate", True) and not all((MODELS / f).is_file() for f in autochart.MODELS[:2]):
+        raise ValueError("Missing vocal separation models. Run scripts/models.py or use the desktop build.")
+
+    if action == "rescan-vocals":
+        user_lyrics = (opts.get("lyrics") or "").strip()
+        if not user_lyrics and not opts.get("no_lyrics"):
+            _notes, existing_lrc, _bpm = autochart.extract_pack_chart(pack, song["id"], duration_ms)
+            if existing_lrc:
+                opts["lyrics"] = existing_lrc
+                opts["online"] = False
+                res = autochart.generate(audio, MODELS, opts, progress=progress)
+                res["provider"] = "Existing chart"
+                res["sync"] = "word"
+                res["status"] = "Vocals rescanned; existing lyrics kept."
+                return res
+        return autochart.generate(audio, MODELS, opts, progress=progress)
+
+    # action == "rescan-both": full vocal separation + pitch tracking + fresh 17-provider synced lyrics
+    opts["online"] = True
+    return autochart.generate(audio, MODELS, opts, progress=progress)
+
+
+def save_song_chart(pack: Path, catalog: dict, data: dict, progress=None) -> None:
+    """Atomically replace a packaged song's VXLA charts and beats without re-encoding audio/video."""
+    import types
+    song_id = data["id"]
+    song, audio = _pack_song_audio(pack, catalog["songs"], song_id)
+    files = {sub: pack / "Songs" / sub / template.format(id=song_id)
+             for sub, template in core.SONG_FILES.items()}
+    catalog_file = core.catalog_path(pack)
+    modified = catalog_file.stat().st_mtime_ns
+    stage = pack / "_stage"
+    if any(p.resolve() != p for p in (*files.values(), stage)):
+        raise ValueError("Song files and staging must be inside this pack.")
+    stage.mkdir(exist_ok=True)
+
+    with tempfile.TemporaryDirectory(dir=stage) as folder:
+        work = Path(folder)
+        if progress:
+            progress(0.20, "Validating edited chart", song_id)
+        draft_txt = work / "draft.txt"
+        draft_txt.write_text(data["text"], encoding="utf-8")
+        parsed = core.parse_ultrastar(draft_txt)
+        tags = parsed["tags"]
+        clock = core.make_clock(tags)
+        duration = core.probe_duration(audio)
+        song_end = core.song_length(parsed, tags, clock, duration)
+        no_lyrics = bool(data.get("no_lyrics", False)) or core.is_no_lyrics(tags)
+        language = _read_existing_language(files["vxla"])
+        chart_args = types.SimpleNamespace(
+            language=language,
+            no_bonus_notes=not data.get("bonus", True),
+            transpose=int(data["transpose"]) if str(data.get("transpose", "")).strip() else None,
+        )
+
+        staged = work / "Songs"
+        for sub in ("vxla", "vxla_feat", "beats"):
+            (staged / sub).mkdir(parents=True)
+        if progress:
+            progress(0.55, "Writing VXLA charts & beats", song_id)
+        core.write_charts(staged, song_id, parsed, clock, song_end, tags, chart_args, no_lyrics=no_lyrics)
+        beats = core.build_beats(song_id, core.parse_number(tags["BPM"]), duration)
+        beats_file = staged / "beats" / f"{song_id}.json"
+        beats_file.write_text(json.dumps(beats, indent=1, ensure_ascii=False), encoding="utf-8")
+
+        for key in ("title", "artist"):
+            val = (data.get(key) or "").strip()
+            if val:
+                song[key] = val
+
+        if core.catalog_path(pack) != catalog_file or catalog_file.stat().st_mtime_ns != modified:
+            raise ValueError("The pack changed during conversion. Reopen it before saving.")
+        project = pack / "Project.gp4"
+        changes = {
+            files["vxla"]: staged / "vxla" / f"{song_id}.vxla",
+            files["vxla_feat"]: staged / "vxla_feat" / f"{song_id}_feat.vxla",
+            files["beats"]: beats_file,
+            catalog_file: None,
+            project: shutil.copy2(project, work / project.name) if project.is_file() else None,
+        }
+        backup = Path(tempfile.mkdtemp(dir=stage))
+        try:
+            with contextlib.ExitStack() as undo:
+                for i, (path, replacement) in enumerate(changes.items()):
+                    if path.exists():
+                        if not path.is_file():
+                            raise ValueError(f"Expected a file at {path}.")
+                        saved = path.replace(backup / f"{i}-{path.name}")
+                        undo.callback(saved.replace, path)
+                    else:
+                        undo.callback(path.unlink, missing_ok=True)
+                    if replacement:
+                        path.parent.mkdir(exist_ok=True)
+                        replacement.replace(path)
+                if progress:
+                    progress(0.85, "Updating Project.gp4", song_id)
+                core.save_catalog(pack, catalog)
+                run("gp4", pack)
+                undo.pop_all()
+        finally:
+            shutil.rmtree(backup, ignore_errors=True)
+    if progress:
+        progress(1.0, "Chart updated", song_id)
+
+
+def change_song(pack, catalog, data, *, delete, progress=None):
     song_id = data["id"]
     matches = [s for s in catalog["songs"] if s["id"].casefold() == song_id.casefold()]
     if len(matches) != 1 or matches[0]["id"] != song_id:
@@ -291,10 +593,12 @@ def change_song(pack, catalog, data, *, delete):
     stage.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=stage) as folder:
         if delete:
+            if progress:
+                progress(0.3, "Deleting song", song_id)
             catalog["songs"].remove(song)
             changes = dict.fromkeys(files.values())
         else:
-            changes = edit_song(pack, song, data, files, Path(folder))
+            changes = edit_song(pack, song, data, files, Path(folder), progress=progress)
 
         project = pack / "Project.gp4"
         if core.catalog_path(pack) != catalog_file or catalog_file.stat().st_mtime_ns != modified:
@@ -327,19 +631,28 @@ def change_song(pack, catalog, data, *, delete):
         shutil.rmtree(backup)
 
 
-def dispatch(action, data, *, session=None):
+def dispatch(action, data, *, session=None, progress=None):
     if action == "info":
         return {"cwd": str(Path.home() if FROZEN else Path.cwd()), "home": str(Path.home()), "sep": os.sep,
                 "ffmpeg": shutil.which("ffmpeg"),
                 "bink": str(BINK) if BINK else None,
                 "pkg": str(PKG) if PKG else None,
                 "autochart": MODELS.is_dir() and importlib.util.find_spec("sherpa_onnx") is not None,
+                "downloader": importlib.util.find_spec("yt_dlp") is not None and bool(shutil.which("ffprobe")),
                 "genre": core.GENRES, "gender": core.GENDERS,
                 "difficulty": core.DIFFICULTIES, "theme": core.THEMES}
-    if action == "browse":
-        return browse(Path(data["path"]), data["kind"])
+    if action in ("browse", "browse-open"):
+        return browse(Path(data["path"]), data["kind"], fallback=action == "browse-open")
+    if action == "probe-audio":
+        return probe_audio(data)
+    if action == "search":
+        if progress:
+            progress(0.0, f"Searching {'YouTube' if data['provider'] == 'youtube' else 'Internet Archive'}…",
+                     data.get("query", ""), indeterminate=True)
+        import downloader
+        return downloader.search(data["query"], data["provider"])
     if action in ("autochart", "lyrics", "save-chart", "compare"):
-        return auto_chart(action, data)
+        return auto_chart(action, data, progress=progress)
     if action == "inspect":
         return inspect_chart(Path(data["chart"]).expanduser().resolve(), data)
     if action == "library":
@@ -361,6 +674,13 @@ def dispatch(action, data, *, session=None):
         run("init", pack)
     catalog = read_catalog(pack)
     songs = catalog["songs"]
+    if action == "download":
+        import downloader
+        if data["provider"] == "url":
+            return downloader.download_url(data["source"], pack, progress=progress)
+        if data["provider"] != "archive":
+            raise ValueError("Choose an Internet Archive recording or Direct URL to download.")
+        return downloader.download(data["source"], pack, progress=progress)
     if action in ("create", "pack"):
         return {"path": str(pack), "name": pack.name, "songs": songs}
     if action == "check":
@@ -380,18 +700,27 @@ def dispatch(action, data, *, session=None):
         if action == "play":
             return play_song(pack, song_id, path, session)
         return path.read_bytes()
-    if action in ("gp4", "add", "edit", "delete", "build"):
+    if action in ("song-lyrics", "rescan-both", "rescan-vocals", "resync-lyrics"):
+        return rescan_or_resync_song(pack, songs, action, data, progress=progress)
+    if action in ("gp4", "add", "commit-draft", "batch-all", "edit", "delete", "save-song-chart", "build"):
         if any(p.is_symlink() for p in pack.rglob("*")):
             raise ValueError("Remove symbolic links from the pack before writing to it.")
         if action == "add":
-            return add_song(pack, songs, data)
+            return add_song(pack, songs, data, progress=progress)
+        if action == "commit-draft":
+            return commit_draft(pack, songs, data, progress=progress)
+        if action == "batch-all":
+            return batch_all(pack, songs, data, progress=progress)
+        if action == "save-song-chart":
+            save_song_chart(pack, catalog, data, progress=progress)
+            return {"path": str(pack), "name": pack.name, "songs": songs}
         if action in ("edit", "delete"):
-            change_song(pack, catalog, data, delete=action == "delete")
+            change_song(pack, catalog, data, delete=action == "delete", progress=progress)
             return {"path": str(pack), "name": pack.name, "songs": songs}
         if action == "build":
             if not songs or dispatch("check", data)["issues"]:
                 raise ValueError("Add songs and resolve missing files before packaging.")
-            return package_pack.build(PKG, pack, run)
+            return package_pack.build(PKG, pack, run, progress=progress)
         return {"log": run("gp4", pack)}
     raise ValueError("Unknown operation.")
 
@@ -417,11 +746,11 @@ def play_song(pack, song_id, path, session):
         except (OSError, core.BuildError, subprocess.SubprocessError):
             result["status"] = "Video unavailable. Showing the chart over black."
     if result["notes"] and not any(n["text"].strip(" ♪") for n in result["notes"]):
-        result["status"] = "This chart has no lyrics. Import a chart with words to see them here."
+        result["status"] = "Pitch bars only (no on-screen lyrics)."
     return result
 
 
-def desktop(action, data, *, session=None):
+def desktop(action, data, *, session=None, progress=None):
     """Translate the native forms to the same operations as the converter."""
     if session:
         preview.stop()
@@ -441,7 +770,7 @@ def desktop(action, data, *, session=None):
             raise ValueError("Could not open the link in your browser.")
         return {}
     if action == "play":
-        return dispatch(action, data, session=session)
+        return dispatch(action, data, session=session, progress=progress)
     if action in ("create", "pack"):
         if not data["location"].strip():
             raise ValueError("Choose a pack folder.")
@@ -455,32 +784,48 @@ def desktop(action, data, *, session=None):
         if not data["location"].strip():
             raise ValueError("Choose a library folder.")
         return dispatch("library", {"path": data["location"]})
-    if action == "browse":
-        return dispatch("browse", {"path": data["path"] or Path.home(), "kind": data["kind"]})
+    if action in ("browse", "browse-open"):
+        return dispatch(action, {"path": data["path"] or Path.home(), "kind": data["kind"]})
     if action == "batch":
         song = {"pack": data["pack"], "chart": data["chart"]}
         if not data["videos"]:
             song["video"] = ""
-    elif action == "add":
-        song = dict(data, **{"preview-start": data["start"], "no-bonus-notes": not data["bonus"]})
-    if action in ("add", "batch"):
-        dispatch("add", song)
+    elif action in ("add", "commit-draft"):
+        song = dict(data, **{"preview-start": data.get("start", ""),
+                             "no-bonus-notes": not data.get("bonus", True),
+                             "no_lyrics": bool(data.get("no_lyrics", False))})
+    if action in ("add", "batch", "commit-draft"):
+        dispatch(action, song, progress=progress)
         if action == "batch":
             return {}
-    if action in ("pack", "create", "add", "refresh", "edit", "delete"):
-        pack = dispatch("pack" if action in ("add", "refresh") else action, data)
-        for song in pack["songs"]:
-            video = Path(pack["path"]) / "Songs/videos" / (song["id"] + ".bk2")
-            song["video"] = video.is_file()
+    if action == "batch-all":
+        outcome = dispatch("batch-all", data, progress=progress)
+        pack = dispatch("pack", data)
+        for song_entry in pack["songs"]:
+            video = Path(pack["path"]) / "Songs/videos" / (song_entry["id"] + ".bk2")
+            song_entry["video"] = video.is_file()
+        pack["issues"] = outcome["issues"]
+        pack["batch"] = outcome["batch"]
+        return pack
+    if action in ("pack", "create", "add", "commit-draft", "refresh", "edit", "delete", "save-song-chart"):
+        pack = dispatch("pack" if action in ("add", "commit-draft", "refresh") else action, data, progress=progress)
+        for song_entry in pack["songs"]:
+            video = Path(pack["path"]) / "Songs/videos" / (song_entry["id"] + ".bk2")
+            song_entry["video"] = video.is_file()
         return pack
     if action == "inspect":
         return dispatch("inspect", {"chart": data["chart"]})
+    if action == "probe-audio":
+        return dispatch("probe-audio", {"audio": data["audio"]})
     if action == "save-chart":
         result = dispatch(action, data)
         return dict(result["song"], chart=result["chart"])
-    if action == "autochart":
-        result = dispatch(action, data)
-        return {"lines": result["chart"].splitlines(), "credit": result.get("credit", {}),
+    if action in ("autochart", "rescan-both", "rescan-vocals", "resync-lyrics"):
+        result = dispatch(action, data, progress=progress)
+        return {"lines": result["chart"].splitlines(),
+                "credit": result.get("credit", {}),
+                "provider": result.get("provider", ""),
+                "sync": result.get("sync", ""),
                 "status": f'{result["notes"]} notes · {result["bpm"]} BPM · {result["words"]} words · {result["status"]}'}
     if action == "compare":
         result = dispatch(action, data)
@@ -489,17 +834,67 @@ def desktop(action, data, *, session=None):
         dispatch(action, data)
         return {"status": "Project.gp4 updated."}
     if action == "build":
-        result = dispatch(action, data)
+        result = dispatch(action, data, progress=progress)
         return {"path": result["path"], "status": f'{result["checks"]} checks passed · {result["size"]/1e6:.1f} MB'}
-    return dispatch(action, data)
+    return dispatch(action, data, progress=progress)
+
+
+def make_progress(root: Path, seq: int):
+    lock = threading.Lock()
+    state = {"last_at": 0.0, "last_stage": "", "value": 0.0}
+    target = root / f"progress-{seq}.json"
+    part = root / f"progress-{seq}.tmp"
+
+    def emit(value: float, stage: str = "", detail: str = "", *, indeterminate: bool = False):
+        now = time.monotonic()
+        clamped = max(0.0, min(1.0, float(value)))
+        with lock:
+            if not indeterminate:
+                clamped = max(state["value"], clamped)
+            stage_changed = stage != state["last_stage"]
+            if not stage_changed and clamped < 1.0 and now - state["last_at"] < 0.08:
+                return
+            state["last_at"] = now
+            state["last_stage"] = stage
+            if not indeterminate:
+                state["value"] = clamped
+        payload = {"value": clamped, "indeterminate": bool(indeterminate),
+                   "stage": stage, "detail": detail}
+        with contextlib.suppress(OSError):
+            part.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            part.replace(target)
+
+    return emit
+
+
+def _load_last_dir(path: Path) -> str:
+    try:
+        saved = path.read_text(encoding="utf-8").strip()
+        if saved and Path(saved).is_dir():
+            return saved
+    except OSError:
+        pass
+    return ""
+
+
+def _save_last_dir(path: Path, folder: str) -> None:
+    if not folder:
+        return
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(folder, encoding="utf-8")
+        tmp.replace(path)
 
 
 def main():
     ui = TOOLS / ("singpack-ui.exe" if os.name == "nt" else "singpack-ui")
     if not ui.is_file():
         sys.exit("Build the Blood interface first. See docs/DESKTOP.md.")
-    settings = Path(os.environ.get("LOCALAPPDATA" if os.name == "nt" else "XDG_CONFIG_HOME")
-                    or Path.home() / ".config") / "SingPack" / "recent.json"
+    config_dir = Path(os.environ.get("LOCALAPPDATA" if os.name == "nt" else "XDG_CONFIG_HOME")
+                      or Path.home() / ".config") / "SingPack"
+    settings = config_dir / "recent.json"
+    last_dir_file = config_dir / "last_dir.txt"
     try:
         recent = json.loads(settings.read_text(encoding="utf-8"))
         if not isinstance(recent, list) or not all(isinstance(p, str) for p in recent):
@@ -507,15 +902,16 @@ def main():
     except (OSError, ValueError):
         recent = []
     info = dispatch("info", {})
-    initial = {"home": info["home"], "recent": recent[:6],
-               **{k: bool(info[k]) for k in ("autochart", "pkg", "bink", "ffmpeg")}}
-    # One private working directory per window. The UI polls only during a job.
+    initial = {"home": info["home"], "last_dir": _load_last_dir(last_dir_file), "recent": recent[:6],
+               **{k: bool(info[k]) for k in ("autochart", "pkg", "bink", "ffmpeg", "downloader")}}
+    # One private working directory per window. The UI polls progress and reply during a job.
     with tempfile.TemporaryDirectory(prefix="singpack-") as folder, contextlib.ExitStack() as cleanup:
         cleanup.callback(preview.stop)
         root = Path(folder)
         (root / "start.json").write_text(json.dumps(initial), encoding="utf-8")
         with subprocess.Popen([ui], cwd=root, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL) as child:
             last = None
+            last_prog = None
             for line in child.stdout:
                 if not line.startswith(b"{"):
                     continue
@@ -524,8 +920,14 @@ def main():
                 action = request["action"]
                 if last:
                     last.unlink(missing_ok=True)
+                if last_prog:
+                    last_prog.unlink(missing_ok=True)
+                prog_path = root / f"progress-{seq}.json"
+                emit = make_progress(root, seq)
                 try:
-                    result = desktop(action, request["form"], session=root)
+                    result = desktop(action, request["form"], session=root, progress=emit)
+                    if action in ("browse", "browse-open") and result.get("path"):
+                        _save_last_dir(last_dir_file, result["path"])
                     if action in ("create", "pack", "clear"):
                         if action == "clear":
                             recent = []
@@ -541,6 +943,7 @@ def main():
                 part = root / "reply.tmp"
                 part.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
                 last = root / f"reply-{seq}.json"
+                last_prog = prog_path
                 part.replace(last)
             return child.wait()
 

@@ -27,6 +27,7 @@ fetch() {
         mv "src/$file.part" "src/$file"
     fi
     echo "$2  src/$file" | sha256sum -c -
+    if [[ $file == mobipeg-*.tar.gz ]]; then rm -rf "mobipeg-$revision"; fi
     if [[ $file != *.txt ]]; then tar -xf "src/$file"; fi
     cp "src/$file" "$stage/ffmpeg-source/"
 }
@@ -53,8 +54,9 @@ if [[ -f local/lib/libzs.a ]]; then ln -sf libzs.a local/lib/libz.a; fi
 
 (
     cd "mobipeg-$revision"
-    ./configure "${cross[@]}" --cc="$cc" --extra-ldflags=-static --pkg-config=pkg-config \
-        --pkg-config-flags=--static --disable-doc --disable-debug --enable-small \
+    patch -p1 < "$root/scripts/bink2enc-fast.patch"
+    ./configure "${cross[@]}" --cc="$cc" --extra-cflags="-O3" --extra-ldflags=-static --pkg-config=pkg-config \
+        --pkg-config-flags=--static --disable-doc --disable-debug \
         --enable-gpl --enable-version3 --disable-everything --disable-autodetect --disable-network --enable-libvorbis --enable-zlib \
         --enable-protocol=file,pipe --enable-indev=lavfi \
         --enable-demuxer=bink,mp3,wav,ogg,flac,aac,mov,asf,matroska,aiff,pcm_s16le,pcm_f32le,image2,image2pipe,'image_*_pipe' \
@@ -71,19 +73,22 @@ if [[ -f local/lib/libzs.a ]]; then ln -sf libzs.a local/lib/libz.a; fi
     make -j"$jobs" HOSTCC=gcc HOSTLD=gcc "ffmpeg$ext" "ffprobe$ext"
     install -m 755 "ffmpeg$ext" "ffprobe$ext" "$stage/"
 )
-cp "$script" "$stage/ffmpeg-source/"
+cp "$script" "$root/scripts/bink2enc-fast.patch" "$stage/ffmpeg-source/"
 cat src/agpl-3.0.txt "mobipeg-$revision"/COPYING.{GPLv3,LGPLv2.1} libogg-1.3.6/COPYING libvorbis-1.3.7/COPYING \
     zlib-1.4/LICENSE "$license" > "$stage/ffmpeg-LICENSE"
 cat > "$stage/ffmpeg-NOTICE" <<NOTICE
 SingPack runs the Mobipeg fork of FFmpeg and ffprobe as separate programs.
 https://github.com/quatric/mobipeg/tree/$revision
+Modified with scripts/bink2enc-fast.patch for faster Bink 2 encoding (float DCT,
+inverse quantiser tables, direct full-pel SAD, O(1) MV hash table and VLC bit
+counting, cached intra/residual plans, mv4 search guard, and 8-slice default).
 Copyright the FFmpeg and Mobipeg contributors. Includes the AGPLv3 Bink 2
 codec derived from Simon Berda's bink2enc and Kostya Shishkov's NihAV.
 See ffmpeg-LICENSE for the AGPLv3 and upstream licenses. These builds include libogg 1.3.6
 and libvorbis 1.3.7 from Xiph.org and zlib 1.4. See ffmpeg-LICENSE for terms.
 
-The ffmpeg-source folder contains unmodified source archives and the build
-script. To rebuild, put the script at scripts/ffmpeg.sh in a fresh directory.
+The ffmpeg-source folder contains the source archives, bink2enc-fast.patch and the
+build script. To rebuild, put the script and patch under scripts/ in a fresh directory.
 Copy the archives into build/ffmpeg/$target/src/ and run bash scripts/ffmpeg.sh $target.
 See https://ffmpeg.org/ for the upstream project.
 NOTICE

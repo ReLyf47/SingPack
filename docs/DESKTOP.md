@@ -14,6 +14,32 @@ directory with space for the runtime and models. On Wayland, SingPack supplies
 minimize, maximize/restore and close buttons when the compositor leaves the
 title bar to the application. Drag the heading to move the window.
 
+## Find a song
+
+Open a pack and choose **Add song → Find online**. Pick a source, enter an artist,
+title or direct media URL, and press **Enter**. Only the selected service receives the query.
+
+* **YouTube** searches public video listings. Click **Copy link** to copy
+  the video's YouTube URL to the clipboard. **Use with local audio** fills in the
+  title and artist for your own recording. Check both fields, since the channel
+  may belong to someone else. SingPack reads only metadata from YouTube.
+  See [YouTube’s terms](https://www.youtube.com/static?template=terms).
+* **Internet Archive** searches recordings marked CC0 or public domain by the
+  uploader. Verify permission before downloading. Click **Download** on a
+  recording to fetch it with yt-dlp and start an editable draft. If an item
+  contains several tracks, pick one from the list. Choose a recording up to
+  20 minutes long and 512 MB. Artwork, a matching timed lyric file and
+  supported video are included when available.
+* **Direct URL** downloads a direct `http://` or `https://` audio or video file
+  (for example from your own NAS or local media server) with yt-dlp, or fetches
+  a public-domain `https://archive.org/details/...` item directly. Site extractors
+  are disabled; web pages, playlists and YouTube URLs are rejected.
+
+Each download gets a new folder in `SingPack Downloads` beside the pack.
+If analysis fails, the files stay there and you can adjust the Auto chart inputs.
+Review the draft, then choose **Add song to pack**. Deleting a song from a pack
+leaves its download folder intact.
+
 ## Managing songs
 
 Choose **Edit** on a row in **Songs**. **Details** changes the title, artist,
@@ -26,6 +52,22 @@ Choose a cover image, use a frame from the video, or add, replace or remove a
 background video. Enter a start time in seconds to remake the menu clip from
 the packed recording. **Save changes** applies both tabs together. **Cancel**
 discards the changes.
+
+Under **Advanced**, you can re-chart an already packaged song directly from its
+packaged audio without re-encoding audio or video:
+
+* **Fetch online** pulls synced lyrics across all 17 free online providers using
+  the song's artist and title.
+* **Resync lyrics** keeps the existing vocal pitch bars from the packaged VXLA
+  chart, fetches fresh synced lyrics (or uses pasted/lyricsless mode), and
+  realigns them.
+* **Rescan vocals** re-runs vocal separation and pitch detection on the packaged
+  audio while preserving the existing chart's lyrics.
+* **Rescan vocals & resync lyrics** runs a full vocal rescan in parallel with a
+  fresh 17-provider synced lyrics lookup.
+
+Each option opens the editable **Lyrics & timing draft** so you can inspect or
+adjust lines before clicking **Save chart to pack**.
 
 **Delete** asks for confirmation before removing the song and its packaged
 files. Source files outside the pack stay intact. Both actions refresh
@@ -62,7 +104,7 @@ below create and activate an environment on Linux. On Windows use
 ```bash
 python3.12 -m venv build/venv
 source build/venv/bin/activate
-python -m pip install numpy==2.2.6 sherpa-onnx==2.0.4 sen-romanizer==0.1.0 uroman==1.3.1.1 regex==2025.11.3
+python -m pip install numpy==2.2.6 sherpa-onnx==2.0.4 sen-romanizer==0.1.0 uroman==1.3.1.1 regex==2025.11.3 yt-dlp==2026.12.12
 python scripts/models.py
 # Build the native UI as described below, then launch the worker.
 python studio.py
@@ -77,31 +119,31 @@ the staged tools if present and otherwise searches PATH.
 
 ## Lyrics and romanization
 
-Auto chart uses pasted text first, then a matching UTF-8 file such as
-`Track.lrc` beside `Track.flac`, then embedded lyrics. LRC timestamps anchor
-lines or words to detected notes. With plain text, SingPack uses local speech
-recognition to estimate word timing. Without lyrics it tries transcription.
+Auto chart forces online lookup across 17 free, zero-API-key providers in
+parallel while vocal separation runs:
 
-Automatic online lookup is on by default when transcription fails or finds too
-few words. Turn it off for local-only generation. **Find lyrics online** starts
-an explicit search. Only use lyrics you have permission to use.
+* **Word-synced (highest priority):** BetterLyrics (Apple Music TTML), lrc.red
+  TTML, Binimum TTML, Lrcmux (multi-source word/line JSON), BetterLyrics (QQ
+  Music QRC), Unison (with contributor attribution buttons), and SimpMusic.
+* **Line-synced & regional:** LRCLIB (exact & search), NetEase (YRC/LRC),
+  KuGou, Megalobiz, and PetitLyrics.
+* **Plain fallback:** Genius, lyrics.ovh, ChartLyrics, and Lyrist.
 
-* [LRCLIB](https://lrclib.net/docs) receives artist and title from the form,
-  audio tags or an `Artist - Title` filename. SingPack checks both names and
-  a two-second duration tolerance, preferring timed results.
-* **Include Unison and lyrics.ovh** is off by default. Without a timed match,
-  [Unison](https://github.com/better-lyrics/unison#attribution) receives the
-  artist, title and rounded duration. SingPack uses line times from TTML and
-  LRC. The song and contributor credits open their pages in your browser.
-* If neither has a match, [lyrics.ovh](https://github.com/NTag/lyrics.ovh#api)
-  receives artist and title. Check the recording version for this source.
-  Failed lookups preserve any locally recognized words.
+Local `.lrc` sidecars and embedded lyrics are still used when online lookup
+finds no timed match, followed by local Whisper transcription running strictly
+over detected vocal segments. Pasted lyrics override online search. Enable
+**No on-screen lyrics** (or `--no-lyrics` / `#NOLYRICS:1`) to skip lyrics
+completely while keeping full pitch bars and scoring for videos with burned-in
+lyrics. Credits, stage directions (such as `(upbeat music)` or `[Instrumental]`),
+and non-vocal sections are stripped and gated out using vocal-to-accompaniment
+energy ratio, vocal formant/flatness cues, octave consistency, and synced lyric
+boundaries.
 
 Enable **Romanize lyrics locally in the draft** to write non-Latin words in
-Latin letters. The input text stays intact, so **Edit inputs** lets you regenerate
+Latin letters. The input text stays intact, so **Back to setup** lets you regenerate
 the draft in its original script. Names, missing vowels and ambiguous characters
 can lead to incorrect readings. Without Japanese kana, Han characters default
-to Mandarin. Check the readings and timing before saving.
+to Mandarin. Check the readings and timing before adding to the pack.
 
 [sen-romanizer](https://pypi.org/project/sen-romanizer/) handles Korean, Japanese,
 Mandarin, Cyrillic and Greek. Its bundled dictionary uses JMdict and CC-CEDICT

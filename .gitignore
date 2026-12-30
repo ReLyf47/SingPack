@@ -1,6 +1,7 @@
 # Song packs: media only, never commit copyrighted audio or video
 mypack/
 packs/
+SingPack Downloads/
 extracted/
 *.pkg
 *.bk2
