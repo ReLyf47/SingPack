@@ -29,7 +29,7 @@ def freeze():
         raise ValueError(f"Invalid Python archive. Remove {runtime.resolve()} and retry.")
     if not Path("tools/python.exe").exists():
         with zipfile.ZipFile(runtime) as archive:
-            archive.extractall(m for m in archive.namelist() if m.startswith("tools/"))
+            archive.extractall(members=[m for m in archive.namelist() if m.startswith("tools/")])
     site = Path("tools/Lib/site-packages")
     subprocess.run([
         sys.executable, "-m", "pip", "install", "--target", str(site), "--upgrade",
