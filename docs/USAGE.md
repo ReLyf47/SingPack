@@ -40,7 +40,7 @@ Up to seven files, named after an id derived from the title
 | `Songs/audio/<id>.ogg` | Vorbis, 48 kHz stereo | `#MP3` |
 | `Songs/audio_preview/<id>_preview.ogg` | 30 s excerpt | `#MP3` |
 | `Songs/beats/<id>.json` | beat grid + spectrum config | `#BPM` |
-| `Songs/covers/<id>.png` | 512×512 RGB | `#COVER` |
+| `Songs/covers/<id>.png` | 512×512 RGB | `--cover`, `#COVER`, embedded artwork, video frame or solid fallback |
 | `Songs/videos/<id>.bk2` | Bink 2, 1280×720, 25 fps | `#VIDEO`, or skipped |
 | `Songs/vxla/<id>.vxla` | solo chart, XML | note lines |
 | `Songs/vxla_feat/<id>_feat.vxla` | duet-capable chart, XML | note lines |
@@ -107,8 +107,10 @@ Bracketed markers in the title are dropped, so `Eté 90 [DUET]` is listed as
 Confirmed on a console: **a song with no `.bk2` appears in the list and plays
 normally, on a black background.** Lyrics, pitch bar and scoring are unaffected.
 
-That matters because video is most of a song's weight and all of its encoding
-time. Pass `--bink-exe` to get one, leave it out and the song ships without.
+With [Mobipeg's FFmpeg](TOOLING.md#native-bink-2-video) on PATH, `add` converts a
+local `#VIDEO` or `--video` file automatically. Use `--no-video` to skip it.
+`--preview-start` controls the in-game menu clip. Desktop Preview always
+starts at zero and plays the complete recording.
 
 | | Per song | 200 songs |
 |---|---|---|
@@ -116,15 +118,8 @@ time. Pass `--bink-exe` to get one, leave it out and the song ships without.
 | `--video-bitrate 100000` | ~22 MB | ~4 GB |
 | `--video-bitrate 300000`, retail quality | ~50 MB | ~10 GB |
 
-**Encoding is the expensive part**, not the size: around ten minutes a song under
-Wine with two running in parallel, so a 200-song library is most of a day. See
-[TOOLING.md](TOOLING.md#rad-video-tools-optional-for-background-videos) for what
-governs that.
-
-The practical shape, and what this pack does: `--no-video` for the library, then
-a second pass with `--video-only --video-bitrate 300000` over the handful of
-songs that actually get watched. Twenty songs is a couple of hours rather than
-twenty.
+To add backgrounds later, use `--video-only --video-bitrate 300000` for selected
+songs, then refresh the GP4 manifest. Actual sizes vary with the source.
 
 ## Ids collide, and `add` stops when they do
 

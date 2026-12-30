@@ -35,7 +35,7 @@ def freeze():
         sys.executable, "-m", "pip", "install", "--target", str(site), "--upgrade",
         "--platform", "win_amd64", "--python-version", "3.12", "--only-binary=:all:",
         "--no-compile", "pyinstaller==6.22.3", "pefile==2023.2.7", "pywin32-ctypes==0.2.3",
-        "numpy==2.2.6", "sherpa-onnx==2.0.4"
+        "numpy==2.2.6", "sherpa-onnx==2.0.4", "sen-romanizer==0.1.0", "uroman==1.3.1.1", "regex==2025.11.3"
     ], check=True)
     subprocess.run(["magick", "-background", "none", "-density", "512", "../../studio/logo.svg",
                     "-define", "icon:auto-resize=256,128,64,48,32,16", "SingPack.ico"], check=True)
@@ -64,6 +64,8 @@ def installer():
         <Feature Id="Main" Title="SingPack" Level="1"/>
       </Product>
     </Wix>""")
+    if version := os.environ.get("SINGPACK_VERSION"):
+        wix.find("{*}Product").set("Version", version)
     ET.register_namespace("", "http://schemas.microsoft.com/wix/2006/wi")
     feature = wix.find(".//{*}Feature")
     folders = {APP: wix.find(".//*[@Id='INSTALLDIR']")}

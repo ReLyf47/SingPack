@@ -12,7 +12,7 @@ if [[ $(blood --version) != "blood 0.0.26 "* ]]; then
 fi
 sdk=$(dirname "$(realpath "$(command -v blood)")")
 export BLOOD_STD_STORE=${BLOOD_STD_STORE:-$sdk/std-store} BLOOD_CPU=generic
-pkg-config --print-errors --exists wayland-client xkbcommon xcb xcb-randr freetype2 harfbuzz fontconfig
+pkg-config --print-errors --exists wayland-client wayland-protocols xkbcommon xcb xcb-randr freetype2 harfbuzz fontconfig
 
 mkdir -p build/gpu
 cd build/gpu
@@ -32,6 +32,10 @@ fetch "$licenses/LICENSE.MIT" c7fea58d1cfe49634cd92e54fc10a9d871f4b275321a4cd8c0
 fetch "$licenses/LICENSE.APACHE" a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9
 unzip -oq "$zip" 'include/webgpu/*.h' lib/libwgpu_native.so
 
+protocols=$(pkg-config --variable=pkgdatadir wayland-protocols)
+wayland-scanner client-header "$protocols/stable/xdg-shell/xdg-shell.xml" include/xdg-shell.h
+wayland-scanner client-header "$protocols/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml" include/xdg-decoration.h
+
 # Blood accepts native SDK headers under <compiler prefix>/include.
 mkdir -p bin
 export BLOOD_CC=$PWD/bin/wgpu-clang
@@ -40,7 +44,8 @@ cat > "$BLOOD_CC" <<'EOF'
 set -eu
 if [ "${1-}" = -v ]; then exec clang "$@"; fi
 prefix=$(dirname "$(dirname "$(realpath "$0")")")
-exec clang -DUI_LINUX_HAS_WGPU=1 -isystem "$prefix/include" -L"$prefix/lib" '-Wl,-rpath,$ORIGIN:$ORIGIN/lib' "$@"
+exec clang -DUI_LINUX_HAS_WGPU=1 -isystem "$prefix/include" -L"$prefix/lib" '-Wl,-rpath,$ORIGIN:$ORIGIN/lib' \
+    -Wl,--wrap=wl_proxy_add_listener,--wrap=wl_display_disconnect "$@"
 EOF
 chmod +x "$BLOOD_CC"
 (cd "$root/studio" && blood build --opt 1 singpack.main -o "$root/build/gpu/singpack-ui")

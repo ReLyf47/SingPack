@@ -5,9 +5,8 @@ extracted, songs added, rebuilt, re-extracted, contents compared byte for byte,
 then installed and played. The largest pack built this way held 216 songs at
 2.4 GB.
 
-**This does not need Windows.** LibOrbisPkg ships `PkgTool.Core` for macOS and
-Linux and it both extracts and builds. Only optional Bink video encoding needs a
-Windows binary, and that runs under Wine. See [TOOLING.md](TOOLING.md).
+LibOrbisPkg ships `PkgTool.Core` for macOS and Linux. The desktop build uses
+native Bink 2 encoding. See [TOOLING.md](TOOLING.md).
 
 Read [LEGAL.md](../LEGAL.md) first. In short: own the game, own the music, keep
 the result to yourself.

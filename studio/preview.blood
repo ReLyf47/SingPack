@@ -8,6 +8,10 @@ fn tick(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.WindowHost 
         if bytes.len() == 384 * 216 * 4 {
             let id = ui.WindowHost.image(s.host, s.image.raw.to_u64(), bytes.view_of(), 384, 216)
             if id != 0 { s.image = ui.ImageId { raw: id.to_u32() }; s.frame = frame }
+        } else if (std.sys.Fs.read_text("frames/error") ?? "") == "decode" {
+            s.status = "Video unavailable. Showing the chart over black."
+            s.frame = 0
+            s.frames = 0
         }
     }
     s.playing = s.elapsed < s.duration
@@ -20,7 +24,7 @@ fn lane(s: State, mut v: ui.View<Msg>, voice: u64) {
     for n in s.notes {
         if n.player == voice {
             line = n.line
-            if n.end > s.elapsed { break }
+            if n.lyric_end > s.elapsed { break }
         }
     }
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x070719, 0.66)), radius: 8.0 })
@@ -32,7 +36,8 @@ fn lane(s: State, mut v: ui.View<Msg>, voice: u64) {
                     ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xffffff, 0.18) })
             }
             for n in s.notes {
-                if n.player != voice || n.end + 1000 < s.elapsed || n.start > s.elapsed + 5000 { continue }
+                if n.start > s.elapsed + 5000 { break }
+                if n.player != voice || n.end + 1000 < s.elapsed { continue }
                 let x = std.num.max(0.0, 120.0 + (n.start.to_f32() - s.elapsed.to_f32()) * 0.12)
                 let end = std.num.min(720.0, 120.0 + (n.end.to_f32() - s.elapsed.to_f32()) * 0.12)
                 let y = std.num.max(6.0, std.num.min(106.0, 56.0 - (n.pitch.to_f32() - 60.0) * 4.0))
@@ -50,7 +55,7 @@ fn lane(s: State, mut v: ui.View<Msg>, voice: u64) {
             let after = ""
             for n in s.notes {
                 if n.player == voice && n.line == line {
-                    if n.end <= s.elapsed { before.push(n.text) }
+                    if n.lyric_end <= s.elapsed { before.push(n.text) }
                     else if n.start <= s.elapsed { current.push(n.text) }
                     else { after.push(n.text) }
                 }

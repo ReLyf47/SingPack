@@ -21,16 +21,19 @@ mkdir -p "$root/build/ffmpeg/$target/src" "$stage/ffmpeg-source"
 cd "$root/build/ffmpeg/$target"
 jobs=${JOBS:-3}
 fetch() {
-    file=${1##*/}
+    file=${3:-${1##*/}}
     if [[ ! -f "src/$file" ]]; then
         curl -fsSL --proto '=https' --retry 5 --retry-all-errors "$1" -o "src/$file.part"
         mv "src/$file.part" "src/$file"
     fi
     echo "$2  src/$file" | sha256sum -c -
-    tar -xf "src/$file"
+    if [[ $file != *.txt ]]; then tar -xf "src/$file"; fi
     cp "src/$file" "$stage/ffmpeg-source/"
 }
-fetch https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
+revision=6b121ba8ab4ebae3af2c402dcb8ee16b187ec894
+fetch "https://codeload.github.com/quatric/mobipeg/tar.gz/$revision" \
+    7fdae138c6dba6f061a44c0f44d153f8342fc74a05dab0d028932b8edd41dca8 "mobipeg-$revision.tar.gz"
+fetch https://www.gnu.org/licenses/agpl-3.0.txt 0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0
 fetch https://downloads.xiph.org/releases/ogg/libogg-1.3.6.tar.xz 5c8253428e181840cd20d41f3ca16557a9cc04bad4a3d04cce84808677fa1061
 fetch https://downloads.xiph.org/releases/vorbis/libvorbis-1.3.7.tar.xz b33cc4934322bcbf6efcbacf49e3ca01aadbea4114ec9589d1b1e9d20f72954b
 fetch https://zlib.net/fossils/zlib-1.4.tar.gz 02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
@@ -49,31 +52,34 @@ done
 if [[ -f local/lib/libzs.a ]]; then ln -sf libzs.a local/lib/libz.a; fi
 
 (
-    cd ffmpeg-9.1
+    cd "mobipeg-$revision"
     ./configure "${cross[@]}" --cc="$cc" --extra-ldflags=-static --pkg-config=pkg-config \
         --pkg-config-flags=--static --disable-doc --disable-debug --enable-small \
-        --disable-everything --disable-autodetect --disable-network --enable-libvorbis --enable-zlib \
+        --enable-gpl --enable-version3 --disable-everything --disable-autodetect --disable-network --enable-libvorbis --enable-zlib \
         --enable-protocol=file,pipe --enable-indev=lavfi \
-        --enable-demuxer=mp3,wav,ogg,flac,aac,mov,asf,matroska,aiff,pcm_s16le,pcm_f32le,image2,image2pipe,'image_*_pipe' \
+        --enable-demuxer=bink,mp3,wav,ogg,flac,aac,mov,asf,matroska,aiff,pcm_s16le,pcm_f32le,image2,image2pipe,'image_*_pipe' \
         --enable-parser=mpegaudio,aac,flac,opus,vorbis,png,mjpeg,webp,h264,vp9 \
-        --enable-decoder=mp3,mp3float,mp2,vorbis,flac,aac,alac,opus,wmav1,wmav2,wmapro,'pcm_*',png,mjpeg,bmp,webp,wrapped_avframe,h264,vp9 \
-        --enable-encoder=libvorbis,png,pcm_s16le,pcm_f32le,rawvideo \
-        --enable-muxer=ogg,wav,pcm_s16le,pcm_f32le,image2,image2pipe,null,rawvideo \
+        --enable-decoder=bink2,mp3,mp3float,mp2,vorbis,flac,aac,alac,opus,wmav1,wmav2,wmapro,'pcm_*',png,mjpeg,bmp,webp,wrapped_avframe,h264,vp9 \
+        --enable-encoder=bink2,libvorbis,png,pcm_s16le,pcm_f32le,rawvideo \
+        --enable-muxer=bink2,ogg,wav,pcm_s16le,pcm_f32le,image2,image2pipe,null,rawvideo \
         --enable-filter=aresample,aformat,anull,anullsrc,pan,atrim,asetpts,sine,aevalsrc,color,format,scale,crop,pad,fps,trim,setpts,null
     for feature in MP3FLOAT_DECODER PCM_F32LE_MUXER LIBVORBIS_ENCODER PNG_ENCODER LAVFI_INDEV \
                    MOV_DEMUXER H264_DECODER VP9_DECODER SCALE_FILTER PAD_FILTER FPS_FILTER \
-                   RAWVIDEO_ENCODER RAWVIDEO_MUXER; do
+                   RAWVIDEO_ENCODER RAWVIDEO_MUXER BINK2_ENCODER BINK2_DECODER BINK2_MUXER BINK_DEMUXER; do
         grep -qx "CONFIG_${feature}=yes" ffbuild/config.mak
     done
     make -j"$jobs" HOSTCC=gcc HOSTLD=gcc "ffmpeg$ext" "ffprobe$ext"
     install -m 755 "ffmpeg$ext" "ffprobe$ext" "$stage/"
 )
 cp "$script" "$stage/ffmpeg-source/"
-cat ffmpeg-9.1/COPYING.LGPLv2.1 libogg-1.3.6/COPYING libvorbis-1.3.7/COPYING \
+cat src/agpl-3.0.txt "mobipeg-$revision"/COPYING.{GPLv3,LGPLv2.1} libogg-1.3.6/COPYING libvorbis-1.3.7/COPYING \
     zlib-1.4/LICENSE "$license" > "$stage/ffmpeg-LICENSE"
 cat > "$stage/ffmpeg-NOTICE" <<NOTICE
-SingPack runs FFmpeg and ffprobe 9.1 as separate programs. Copyright the FFmpeg
-developers, licensed under LGPL 2.1 or later. These builds include libogg 1.3.6
+SingPack runs the Mobipeg fork of FFmpeg and ffprobe as separate programs.
+https://github.com/quatric/mobipeg/tree/$revision
+Copyright the FFmpeg and Mobipeg contributors. Includes the AGPLv3 Bink 2
+codec derived from Simon Berda's bink2enc and Kostya Shishkov's NihAV.
+See ffmpeg-LICENSE for the AGPLv3 and upstream licenses. These builds include libogg 1.3.6
 and libvorbis 1.3.7 from Xiph.org and zlib 1.4. See ffmpeg-LICENSE for terms.
 
 The ffmpeg-source folder contains unmodified source archives and the build

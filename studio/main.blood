@@ -1,5 +1,12 @@
 namespace singpack
 
+extern service WindowControls {
+    fn client_titlebar() -> bool = "singpack_window_client_titlebar"
+    fn minimize() = "singpack_window_minimize"
+    fn maximize() = "singpack_window_maximize"
+    fn drag() = "singpack_window_move"
+}
+
 @derive(std.Json) struct Config {
     home: str = "", recent: Vec<str> = [], ffmpeg: bool = false, bink: bool = false
     autochart: bool = false, pkg: bool = false
@@ -7,11 +14,13 @@ namespace singpack
 
 @derive(std.Json) struct Song {
     id: str, title: str, artist: str, genre: str = "", difficulty: str = ""
+    theme: str = "", gender: str = "", year: i64 = 0, timeless: str = ""
     coopfriendly: str = "", video: bool = false
 }
 @derive(std.Json) struct Entry { name: str, path: str, folder: bool }
+@derive(std.Json) struct Credit { song: str = "", curator: str = "", name: str = "" }
 @derive(std.Json) struct Note {
-    start: u64, end: u64, pitch: i64, text: str, player: u64, line: u64, bonus: bool
+    start: u64, end: u64, lyric_end: u64, pitch: i64, text: str, player: u64, line: u64, bonus: bool
 }
 @derive(std.Json) struct Form {
     pack: str = "", location: str = "", kind: str = "", path: str = ""
@@ -19,10 +28,13 @@ namespace singpack
     genre: str = "Pop", theme: str = "Love", gender: str = "Both", difficulty: str = "Medium"
     start: str = "", transpose: str = "", coop: bool = false, bonus: bool = true
     artist: str = "", title: str = "", online: bool = true
+    romanize: bool = false, extra_sources: bool = false, credit: Credit = Credit {}
+    year: str = "", timeless: bool = false, remove_video: bool = false, auto_cover: bool = false
     videos: bool = true, isolate: bool = true, lyrics: str = "", text: str = "", reference: str = ""
 }
 @derive(std.Json) struct Request { seq: u64, action: str, form: Form }
 @derive(std.Json) struct Reply {
+    credit: Credit = Credit {}
     lyrics: str = "", notes: Vec<Note> = [], frames: u64 = 0
     error: str = "", status: str = "", path: str = "", parent: str = ""
     entries: Vec<Entry> = [], recent: Vec<str> = [], songs: Vec<Song> = [], name: str = ""
@@ -33,15 +45,20 @@ namespace singpack
 }
 
 enum Msg {
+    Window(WindowAction)
     Go(str), Edit(str, str), Toggle(str), Do(str), Recent(u64), Browse(str), Choose(u64)
     Up, Home, Select, Cancel, Page(u64), Play(u64), Tick(u64), Poll, Retry
-    Line(u64, str), Insert(u64), Remove(u64)
+    Line(u64, str), Insert(u64), Remove(u64), Manage(u64, str), Media(bool)
 }
 
+@derive(Copy) enum WindowAction { Minimize, Maximize, Drag, Close }
+
 struct State {
+    client_titlebar: bool = false
     config: Config, form: Form = Form {}, screen: str = "Workspace"
     busy: str = "", seq: u64 = 0, status: str = "", error: str = ""
     name: str = "", songs: Vec<Song> = [], search: str = "", title: str = ""
+    media: bool = false, has_video: bool = false
     picking: str = "", parent: str = "", entries: Vec<Entry> = [], page: u64 = 0
     lines: Vec<str> = [], charts: Vec<str> = [], skipped: Vec<str> = []
     issues: Vec<str> = [], warnings: Vec<str> = [], summary: str = "", output: str = ""
@@ -58,11 +75,18 @@ fn edit(mut s: State, key: str, move value: str) {
         "chart" => s.form.chart = move value
         "audio" => s.form.audio = move value
         "cover" => s.form.cover = move value
-        "video" => s.form.video = move value
+        "video" => {
+            if value.is_empty() && !s.has_video { s.form.auto_cover = false }
+            s.form.video = move value
+        }
         "reference" => s.form.reference = move value
         "artist" => s.form.artist = move value
         "title" => s.form.title = move value
-        "lyrics" => s.form.lyrics = move value
+        "year" => s.form.year = move value
+        "lyrics" => {
+            if value.is_empty() { s.form.credit = Credit {} }
+            s.form.lyrics = move value
+        }
         "start" => s.form.start = move value
         "transpose" => s.form.transpose = move value
         "genre" => s.form.genre = move value
@@ -110,7 +134,7 @@ fn receive(mut s: State, move r: Reply, mut cmds: ui.Cmds<Msg>) needs { std.sys.
     if !r.error.is_empty() { s.error = move r.error; return }
     s.status = move r.status
     match op {
-        "create" | "pack" | "add" | "refresh" => {
+        "create" | "pack" | "add" | "refresh" | "edit" | "delete" => {
             s.form.pack = move r.path
             s.name = move r.name
             s.songs = move r.songs
@@ -119,6 +143,8 @@ fn receive(mut s: State, move r: Reply, mut cmds: ui.Cmds<Msg>) needs { std.sys.
             s.screen = "Songs"
             if op == "create" || op == "pack" { s.config.recent = move r.recent }
             if op == "add" { s.status = "Song added. Project.gp4 updated." }
+            if op == "edit" { s.status = "Changes saved. Project.gp4 updated." }
+            if op == "delete" { s.status = "Song deleted. Project.gp4 updated." }
             if op == "refresh" {
                 s.screen = "Import results"
                 s.status = "${s.batch - s.issues.len()} imported · ${s.issues.len()} failed · ${s.skipped.len()} folders skipped"
@@ -137,8 +163,13 @@ fn receive(mut s: State, move r: Reply, mut cmds: ui.Cmds<Msg>) needs { std.sys.
             s.screen = "Review song"
             s.warnings = move r.warnings
         }
-        "lyrics" => s.form.lyrics = move r.lyrics
-        "autochart" => { s.lines = move r.lines; s.page = 0; s.screen = "Edit draft" }
+        "lyrics" => { s.form.lyrics = move r.lyrics; s.form.credit = move r.credit }
+        "autochart" => {
+            s.form.credit = move r.credit
+            s.lines = move r.lines
+            s.page = 0
+            s.screen = "Edit draft"
+        }
         "library" => { s.charts = move r.charts; s.skipped = move r.skipped; s.screen = "Review library" }
         "check" => {
             s.screen = "Check & build"
@@ -169,24 +200,35 @@ fn navigate(mut s: State, move page: str) {
     s.page = 0
     s.picking = ""
     s.search = ""
-    s.form = Form { pack: s.form.pack.clone(), videos: s.config.bink, online: s.form.online }
+    s.form = Form { pack: s.form.pack.clone(), videos: s.config.bink, online: s.form.online,
+                    romanize: s.form.romanize, extra_sources: s.form.extra_sources }
     if page == "New pack" { s.form.location = std.path.join(s.config.home, "packs") }
     s.screen = move page
 }
 
-fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
-    if !s.busy.is_empty() && !(msg is .Poll) { return move cmds }
+fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost, WindowControls } {
+    if !s.busy.is_empty() && !(msg is .Poll) && !(msg is .Window(_)) { return move cmds }
     let home = msg is .Home
     match move msg {
+        .Window(action) => match action {
+            .Minimize => WindowControls.minimize()
+            .Maximize => WindowControls.maximize()
+            .Drag => WindowControls.drag()
+            .Close => cmds.quit()
+        }
         .Go(page) => {
             if s.playing { send(mut s, "stop", mut cmds) }
-            if page == "Songs" && s.screen == "Song preview" {
+            if page == "Songs" && (s.screen == "Song preview" || s.screen == "Edit song" || s.screen == "Delete song") {
                 s.screen = "Songs"
+                s.picking = ""
                 s.status = ""
                 s.error = ""
             } else { navigate(mut s, move page) }
         }
-        .Retry => { s.screen = "Auto chart"; s.status = ""; s.page = 0 }
+        .Retry => {
+            if s.form.lyrics.is_empty() { s.form.credit = Credit {} }
+            s.screen = "Auto chart"; s.status = ""; s.page = 0
+        }
         .Recent(i) => { s.form.location = s.config.recent[i].clone(); send(mut s, "pack", mut cmds) }
         .Edit(key, val) => edit(mut s, key, move val)
         .Line(i, val) => { if i < s.lines.len() { s.status = ""; s.lines[i] = move val } }
@@ -197,7 +239,12 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             match key {
                 "bonus" => s.form.bonus = !s.form.bonus
                 "coop" => s.form.coop = !s.form.coop
+                "timeless" => s.form.timeless = !s.form.timeless
+                "auto_cover" => s.form.auto_cover = !s.form.auto_cover
+                "remove_video" => { s.form.remove_video = !s.form.remove_video; s.form.auto_cover = false }
                 "online" => s.form.online = !s.form.online
+                "romanize" => s.form.romanize = !s.form.romanize
+                "extra_sources" => s.form.extra_sources = !s.form.extra_sources
                 "isolate" => s.form.isolate = !s.form.isolate
                 "videos" => s.form.videos = !s.form.videos
                 _ => {}
@@ -230,6 +277,24 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .Select => { s.form.location = s.form.path.clone(); s.picking = ""; s.page = 0 }
         .Cancel => { s.picking = ""; s.page = 0; s.error = "" }
+        .Manage(i, screen) => {
+            let song = s.songs[i]
+            s.form = Form {
+                pack: s.form.pack.clone(), online: s.form.online, id: song.id.clone()
+                romanize: s.form.romanize, extra_sources: s.form.extra_sources
+                title: song.title.clone(), artist: song.artist.clone()
+                year: if song.year == 0 { "" } else { "${song.year}" }
+                genre: song.genre.clone(), difficulty: song.difficulty.clone()
+                gender: song.gender.clone(), theme: song.theme.clone()
+                coop: !song.coopfriendly.is_empty(), timeless: !song.timeless.is_empty()
+            }
+            s.has_video = song.video
+            s.media = false
+            s.screen = move screen
+            s.status = ""
+            s.error = ""
+        }
+        .Media(show) => s.media = show
         .Play(i) => {
             s.form.id = s.songs[i].id.clone()
             s.title = "${s.songs[i].artist}   /   ${s.songs[i].title}"
@@ -259,13 +324,13 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost } {
+    provide { std.sys.Host, ui.WindowHost, WindowControls } {
         let json = std.sys.Fs.read_text("start.json") ?? "{}"
         let config = std.json.decode<Config>(json) ?? Config {}
         let window = ui.Window.open(1060.0, 740.0, "SingPack", .Dark, .Standard {})
         if !window.is_open() { return 2u8 }
         defer window.close()
-        let state = State { host: window.host_handle(), config: move config }
+        let state = State { host: window.host_handle(), config: move config, client_titlebar: WindowControls.client_titlebar() }
         let scene = ui.Scene.new<Msg>(1060.0, 740.0)
         window.run_with(mut scene, mut state, 16u64, draw) { mut s, move msg, move cmds =>
             update(mut s, move msg, move cmds)

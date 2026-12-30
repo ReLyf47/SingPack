@@ -17,7 +17,7 @@ fn draft(s: State, mut v: ui.View<Msg>) {
         v.space()
         btn(mut v, "save", "Save chart & continue", .Do("save-chart"), true)
     }
-    label(mut v, "guide", "Check the start, length, pitch and words of each note. Keep the #MP3 filename unchanged.")
+    label(mut v, "guide", "Check timing, pitch and words. A ~ holds the previous syllable. Keep the #MP3 filename unchanged.")
     v.row("pages", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
         label(mut v, "range", "Lines ${first + 1}–${end} of ${count}")
         v.space()

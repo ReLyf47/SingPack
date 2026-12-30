@@ -1,0 +1,159 @@
+name: Release SingPack
+
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build tools
+        run: |
+          pacman -Syu --needed --noconfirm git uv unzip dotnet-sdk-10.0 cmake ninja nasm musl \
+            mingw-w64-gcc clang lld wayland wayland-protocols libxkbcommon libxcb freetype2 \
+            harfbuzz fontconfig wine imagemagick librsvg msitools xorg-server-xvfb xorg-xauth
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare Python and Blood
+        run: |
+          uv venv --python 3.12 --seed build/venv
+          build/venv/bin/python -m pip install numpy==2.2.6 sherpa-onnx==2.0.4 pyinstaller==6.22.3 \
+            sen-romanizer==0.1.0 uroman==1.3.1.1 regex==2025.11.3
+          echo "$PWD/build/venv/bin" >> "$GITHUB_PATH"
+          curl -fsSL --retry 4 https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz -o build/blood.tar.gz
+          echo '48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  build/blood.tar.gz' | sha256sum -c -
+          mkdir build/blood-sdk
+          tar xzf build/blood.tar.gz -C build/blood-sdk
+          echo "$PWD/build/blood-sdk" >> "$GITHUB_PATH"
+          git clone --depth 1 --branch v0.0.26 https://github.com/anomalyco/blood.git build/blood-release
+          echo "BLOOD_PKG_OFFICIAL_REPO=$PWD/build/blood-release" >> "$GITHUB_ENV"
+      - name: Build desktop dependencies
+        run: |
+          python scripts/models.py
+          bash scripts/pkgtool.sh
+          bash scripts/ffmpeg.sh linux
+          bash scripts/ffmpeg.sh windows
+          bash scripts/ui.sh
+          bash scripts/ui-windows.sh
+      - name: Check lyric sources and romanization offline
+        run: |
+          python - <<'PY'
+          from unittest.mock import patch
+          import autochart
+          from romanize import romanize
+
+          plain = dict(artistName="CI", trackName="Check", duration=3, plainLyrics="Plain")
+          timed = "[00:00.50]안녕\n[00:02.00]Café"
+          with patch("autochart.lyric_request", return_value=[plain, dict(plain, syncedLyrics=timed)]) as request:
+              assert autochart.search_lyrics("CI", "Check", 3, extra=True)["lyrics"] == timed
+              assert request.call_count == 1
+          with patch("autochart.lyric_request", side_effect=[[], None, {"lyrics": "Example"}]) as request:
+              assert autochart.search_lyrics("CI", "Check", 3, extra=True)["lyrics"] == "Example"
+              assert [call.args[0] for call in request.call_args_list] == ["LRCLIB", "Unison", "lyrics.ovh"]
+          notes = autochart.align([[0, 300, 60]], [], timed, romanized=True)
+          assert [(s, w) for s, _, _, w in notes if w != "♪"] == [(50, "annyeong"), (200, "Café")]
+          assert romanize("日本語 です") == "nihongo desu"
+          assert romanize("नमस्ते") == "namaste"
+          PY
+      - name: Check native video, chart, full preview and pack changes
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from unittest.mock import patch
+          import letssing, studio
+
+          with TemporaryDirectory() as folder:
+              root = Path(folder)
+              pack = root / "pack"
+              chart = root / "song.txt"
+              chart.write_text("#TITLE:Check\n#ARTIST:CI\n#MP3:silence.wav\n#VIDEO:frame.png\n"
+                               "#BPM:120\n: 0 4 0 Hi\n: 4 4 2 ~\nE\n")
+              ffmpeg = letssing.require_ffmpeg()
+              letssing.run([ffmpeg, "-f", "lavfi", "-i", "anullsrc", "-t", "32", str(root / "silence.wav")])
+              letssing.run([ffmpeg, "-f", "lavfi", "-i", "color=s=320x240", "-frames:v", "1", str(root / "frame.png")])
+              studio.dispatch("create", {"pack": str(pack)})
+              song = {"pack": str(pack), "chart": str(chart), "id": "Check"}
+              assert not studio.dispatch("inspect", dict(song, video=""))["video"]
+              studio.dispatch("add", song)
+              cover = pack / "Songs/covers/Check.png"
+              expected = root / "expected.png"
+              letssing.encode_cover(ffmpeg, root / "frame.png", expected)
+              assert cover.read_bytes() == expected.read_bytes()
+              video = pack / "Songs/videos/Check.bk2"
+              assert video.read_bytes()[:4] == b"KB2j"
+              letssing.run([ffmpeg, "-xerror", "-i", str(video), "-f", "rawvideo", "-"])
+              assert "Songs/videos/Check.bk2" in (pack / "Project.gp4").read_text()
+              assert not studio.dispatch("check", song)["issues"]
+              with patch("preview.play") as play:
+                  result = studio.dispatch("play", song)
+                  play.assert_called_once_with(pack / "Songs/audio/Check.ogg")
+                  assert result["duration"] > 31000
+                  assert [n["text"] for n in result["notes"]] == ["Hi", ""]
+              assert studio.dispatch("build", song)["checks"] >= 24
+              target = dict(pack=str(pack), id="Check")
+              audio = pack / "Songs/audio/Check.ogg"
+              original = audio.read_bytes()
+              changes = dict(target, title="Updated", artist="CI", genre="Rock", gender="Both", theme="Love",
+                             difficulty="Hard", coop=True, year="2021", timeless=False, start="29",
+                             cover=str(root / "frame.png"), video="", remove_video=False)
+              edited = studio.desktop("edit", changes)
+              assert edited["songs"][0]["video"] and audio.read_bytes() == original
+              saved = letssing.load_catalog(pack)["songs"][0]
+              assert (saved["title"], saved["year"], saved["coopfriendly"]) == ("Updated", 2021, "Coop")
+              assert 2 < letssing.probe_duration(pack / "Songs/audio_preview/Check_preview.ogg") < 4
+              with patch("studio.run", side_effect=letssing.BuildError("GP4 failed")):
+                  try:
+                      studio.desktop("delete", target)
+                  except letssing.BuildError:
+                      assert video.is_file() and letssing.load_catalog(pack)["songs"] == [saved]
+                  else:
+                      raise AssertionError("Delete ignored a failed manifest update")
+              assert not studio.desktop("delete", target)["songs"]
+              assert not letssing.load_catalog(pack)["songs"]
+              assert not any(p.is_file() for p in (pack / "Songs").rglob("*"))
+              assert "Songs/" not in (pack / "Project.gp4").read_text()
+          PY
+      - name: Package the Linux executable and Windows EXE and MSI
+        run: |
+          python -m PyInstaller --noconfirm scripts/linux.spec
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            export SINGPACK_VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          xvfb-run -a python scripts/windows.py
+          cd dist
+          sha256sum SingPack-Linux-x64 SingPack-Windows-x64.{exe,msi} > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SingPack
+          path: dist/
+          compression-level: 0
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: SingPack
+      - name: Publish verified downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "SingPack $GITHUB_REF_NAME" --generate-notes \
+            SingPack-Linux-x64 SingPack-Windows-x64.{exe,msi} SHA256SUMS

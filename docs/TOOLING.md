@@ -8,7 +8,7 @@ Windows-only**. The whole pipeline was developed and verified on macOS.
 | Python 3.9+ | the converter | any |
 | FFmpeg | audio, previews, covers | any |
 | LibOrbisPkg `PkgTool` | extracting and building the PKG | Windows, macOS, Linux |
-| RAD Video Tools | background videos, optional | Windows binary, runs under Wine |
+| Mobipeg build of FFmpeg | Bink 2 video, optional | bundled on Linux and Windows |
 
 ## Python 3.9+
 
@@ -67,23 +67,34 @@ chmod +x pkgtool/PkgTool.Core
 ./pkgtool/PkgTool.Core          # prints the verb list
 ```
 
-## RAD Video Tools (optional, for background videos)
+## Native Bink 2 video
 
-Only needed if you want real video behind the lyrics. A song without one plays
-normally on a black background, confirmed on hardware, and weighs roughly 5 MB
-against 55 MB with video, so skipping it is the sensible default for a library.
-See `--no-video` in [USAGE.md](USAGE.md#background-video).
+The desktop builds use [Mobipeg](https://github.com/quatric/mobipeg), an FFmpeg
+fork with a Bink 2 encoder and decoder. The encoder writes `KB2j`, the revision
+used by retail videos. It encodes directly from the source, without temporary
+PNG sequences. SingPack verifies the size, frame count, resolution and frame
+rate before publishing the file. Native output still needs a console test.
 
-Download the Windows installer from [RAD Video Tools](https://www.radgametools.com/bnkdown.htm).
-For a private build, the staging script checks the pinned installer and
-extracts `radvideo64.exe` with 7-Zip.
+For CLI use, follow the [build prerequisites](DESKTOP.md#building-the-applications)
+and put the resulting tools on PATH. Standard FFmpeg builds generally lack
+`bink2video`.
 
 ```bash
-bash scripts/video.sh windows
+bash scripts/ffmpeg.sh linux
+export PATH="$PWD/build/tools/linux:$PATH"
+ffmpeg -hide_banner -encoders | grep bink2video
 ```
 
-Find the encoder under `build/tools/windows/`. See [desktop builds](DESKTOP.md)
-for Linux runtime staging and private builds.
+With a video in the chart or a `--video` override, `add` uses this encoder
+automatically. For a solid background, pass `--bink-exe "$(command -v ffmpeg)"`
+and a `--video-color` without a source video. Use `--no-video` to skip the
+background. See [USAGE.md](USAGE.md#background-video).
+
+## Legacy RAD Video Tools for the CLI
+
+Existing CLI users can still supply a separately installed `radvideo64.exe`
+with `--bink-exe`. The following notes apply only to that older route. It
+requires Wine on Linux and macOS. RAD is excluded from desktop releases.
 
 ### Running it on macOS or Linux
 
@@ -112,9 +123,6 @@ scale, `/U#` to cap CPU count, `/@filename` for per-frame hint files:
 ```bash
 wine radvideo64.exe Bink2c "$(winepath -w in.avi)" "$(winepath -w out.bk2)" /O
 ```
-
-So bulk encoding is not blocked by licensing, contrary to what the free-tools
-download page suggests.
 
 **Feed it images, not video.** Bink's own AVI and QuickTime readers go through
 Wine's media backend and fail there:

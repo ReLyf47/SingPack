@@ -16,11 +16,13 @@ datas.extend([
     (str(next(site.glob("pyinstaller-*.dist-info/licenses/COPYING.txt"))), "licenses/pyinstaller")
 ])
 
-a = Analysis([str(root / "studio.py")], datas=datas, binaries=binaries, hiddenimports=hidden)
+a = Analysis([str(root / "studio.py")], datas=datas, binaries=binaries, hiddenimports=hidden,
+             hookspath=[SPECPATH])
 pyz = PYZ(a.pure)
 # Keep the external programs together with their notices and models.
 extras = [("tools/" + path.relative_to(tools).as_posix(), str(path), "DATA")
-          for path in sorted(tools.rglob("*")) if path.is_file()]
+          for path in sorted(tools.rglob("*")) if path.is_file()
+          and path.name not in {"radvideo64.exe", "RAD-NOTICE.txt"}]
 exe = EXE(pyz, a.scripts, exclude_binaries=True, name="SingPack", icon=icon, upx=False, console=False)
 COLLECT(exe, a.binaries, a.datas, extras, name="SingPack", upx=False)
 EXE(pyz, a.scripts, a.binaries, a.datas, extras, name="SingPack-Windows-x64", icon=icon, upx=False, console=False)

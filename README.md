@@ -8,7 +8,7 @@
 for **Let’s Sing 2025 on PS4**. Import an UltraStar chart or generate a draft
 from audio, preview the lyrics and pitch bars, then build and validate a DLC package.
 
-[Build the desktop app](docs/DESKTOP.md#building-the-applications) · [Use the CLI](docs/USAGE.md) · [Package and install](docs/PACKAGING.md)
+[Downloads](https://github.com/ReLyf47/SingPack/releases) · [Build the desktop app](docs/DESKTOP.md#building-the-applications) · [Use the CLI](docs/USAGE.md) · [Package and install](docs/PACKAGING.md)
 
 > [!IMPORTANT]
 > SingPack targets the PS4 release `CUSA46879` and the existing French DLC slot
@@ -25,14 +25,14 @@ from audio, preview the lyrics and pitch bars, then build and validate a DLC pac
 | UltraStar `.txt` chart | Converts lyrics and notes, preserves duet parts and adjusts the singing range by whole octaves. |
 | FLAC, MP3, WAV, Ogg or M4A | **Auto chart** estimates a single vocal melody and creates an editable UltraStar draft. |
 | A folder of songs | **Library** imports one song per subfolder and prefers a `[MULTI]` duet chart when present. |
-| VP9 or H.264 video in MP4 | With the optional RAD encoder, converts the picture to Bink 2 at 720p and 25 fps. The selected audio supplies the soundtrack. |
+| VP9 or H.264 video in MP4 | Converts the picture to Bink 2 at 720p and 25 fps. The selected audio supplies the soundtrack. |
 | An extracted DLC pack | Adds songs alongside the existing catalog. Duplicate song IDs require a new ID before import. |
 
 ## Get started
 
 This repository contains the source and build scripts. The [desktop guide](docs/DESKTOP.md)
 covers the build dependencies, native [Blood](https://github.com/anomalyco/blood)
-interface and optional video encoder. The build scripts produce the following files
+interface and native video encoder. The build scripts produce the following files
 in `dist/` on an x86-64 Linux build host.
 
 | Target | Local build output |
@@ -40,8 +40,9 @@ in `dist/` on an x86-64 Linux build host.
 | Windows 10/11 x64 | `SingPack-Windows-x64.msi` or `SingPack-Windows-x64.exe` |
 | Linux x86-64 | `SingPack-Linux-x64` |
 
-The desktop builds bundle Python, FFmpeg, FFprobe, the chart models and
-LibOrbisPkg PkgTool. Keep builds that include the proprietary RAD encoder private.
+The desktop builds include Python, the [Mobipeg](https://github.com/quatric/mobipeg)
+fork of FFmpeg and FFprobe, the chart models and LibOrbisPkg PkgTool.
+On Linux run `chmod +x SingPack-Linux-x64` before first launch. Video works without Wine.
 
 ### Build your first pack
 
@@ -50,11 +51,14 @@ LibOrbisPkg PkgTool. Keep builds that include the proprietary RAD encoder privat
 2. Under **Add songs**, choose **Chart**, **Auto chart** or **Library**.
    For a generated draft, check the words, pitch and timing before selecting
    **Save chart & continue**.
-3. In **Review song**, confirm the audio, cover, video and preview start.
-   Leave video empty for a black background. Click **Add song**.
-4. Click **Preview** on a song to hear up to 30 seconds of its packaged audio.
-   Follow the highlighted syllables, duet parts and gold bonus notes.
-   Keep the original video in place for the animated background.
+3. In **Review song**, confirm the audio, cover, video and in-game preview start.
+   Choose **Unset** to clear optional files, including those supplied by the chart.
+   Leaving video empty gives a black background. Click **Add song**.
+4. Click **Preview** to play the full song from the beginning with its packaged
+   video, highlighted syllables, duet parts and gold bonus notes. The game's
+   song menu still uses a separate clip of up to 30 seconds.
+   Use **Edit** to change [song details, cover, video or menu preview](docs/DESKTOP.md#managing-songs).
+   **Delete** asks for confirmation before removing the song from the pack.
 5. Open **Check & build** and resolve any missing required files. **Build PKG**
    refreshes `Project.gp4`, creates a new output folder beside your pack and
    validates the package. Follow the [installation guide](docs/PACKAGING.md)
@@ -67,12 +71,15 @@ full mix, or turn it off for an isolated vocal. Paste lyrics in singing order
 to supply your own words. You can compare the draft’s pitch and timing with a
 reference chart using [note F1](docs/DESKTOP.md#what-accuracy-means).
 
-The recording stays on your computer. **Online fallback is on by default.**
-If local transcription fails or produces no usable words, SingPack sends
-the artist and title to [LRCLIB](https://lrclib.net/docs). It checks the
-recording length locally and accepts matches within two seconds. A failed lookup
-leaves the notes editable. Turn the switch off for offline generation, or
-use **Find lyrics online** to request a match yourself.
+Auto chart also reads matching `.lrc` files and embedded lyrics. **Romanize**
+writes a draft in Latin letters locally. The recording stays on your computer.
+**Online fallback is on by default.** If no lyrics are available and transcription
+falls short, SingPack sends artist and title to LRCLIB. You can opt into Unison
+and lyrics.ovh as extra sources, or turn off automatic searches. See
+[Lyrics and romanization](docs/DESKTOP.md#lyrics-and-romanization). In an UltraStar draft,
+`~` holds the previous syllable over another pitch. The preview and exported
+lyric line display that syllable once. If a draft has no words, use **Edit inputs**
+to supply them before saving.
 
 ## Command line
 
@@ -91,20 +98,16 @@ black. Resolve any other missing files before packaging. Regenerate the GP4
 manifest after every addition and before each build. See the [CLI guide](docs/USAGE.md)
 for batch conversion, chart-only edits and video options.
 
-## Testing and compatibility
+## Releases and compatibility
 
-Run the converter checks with Python 3.9+ and the desktop tests in the
-[Python 3.12 environment](docs/DESKTOP.md#charting-from-source).
-
-```bash
-python3 test_letssing.py
-python3 -m unittest -v test_autochart test_preview test_studio
-```
+Pushes to `main` run the [build and tests](.github/workflows/release.yml) and
+save the downloads as a workflow artifact. Only a version tag such as `v1.2.0`
+publishes a GitHub release with all three downloads and SHA-256 checksums.
 
 The original converter was tested on PS4 with a 216-song pack, including
 duets and Bink 2 video. This fork’s desktop workflow was tested on Linux and
 the Windows executable was exercised under Wine. The preview helps check timing.
-Scoring and final presentation still need a console test.
+The new native encoder's output and final scoring still need a console test.
 
 ## Project and credits
 

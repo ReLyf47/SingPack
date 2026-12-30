@@ -20,16 +20,9 @@ Answering any of these is worth more than a feature:
 
 ## Before you open a pull request
 
-```bash
-python3 test_letssing.py
-```
-
-All checks must pass. If you change how a chart is rendered, add a check that
-fails when the change is wrong: the tests exist because three separate bugs in
-this converter produced silently wrong output rather than an error.
-
-Keep to the standard library. No third-party Python packages, so that the tool
-runs anywhere Python does.
+Check your change on a temporary pack with synthetic media. Follow the
+[release workflow](.github/workflows/release.yml) for the build and media checks.
+Keep the CLI converter compatible with the Python standard library.
 
 ## What is useful in a bug report
 

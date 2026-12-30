@@ -52,8 +52,10 @@ result to yourself:
   void your warranty, and may get the console or account banned. That is between
   you and them.
 - **Bink.** Bink is proprietary, licensed software from RAD Game Tools / Epic.
-  This project neither redistributes it nor reimplements it. Whether you may use
-  its encoder for a given purpose is governed by RAD's terms, not by this page.
+  Desktop builds run the independent [Mobipeg](https://github.com/quatric/mobipeg)
+  fork of FFmpeg, including its AGPLv3 Bink 2 codec. They include the codec
+  source archive, build script and license notices. They contain no RAD binaries.
+  Use of a separately installed RAD encoder with the CLI is subject to RAD's terms.
 
 **Do not redistribute the packs you build.** A finished pack contains commercial
 recordings and, if you built on the retail DLC, the publisher's own songs and

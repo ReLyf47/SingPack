@@ -2,7 +2,7 @@
 """Native SingPack launcher and local conversion worker."""
 
 import contextlib
-import hashlib
+import filecmp
 import importlib.util
 import io
 import json
@@ -29,17 +29,7 @@ else:
     TOOLS = ROOT / "build" / "tools" / ("windows" if os.name == "nt" else "linux")
 if TOOLS.is_dir():
     os.environ["PATH"] = str(TOOLS) + os.pathsep + os.environ.get("PATH", "")
-if os.name != "nt" and (TOOLS / "wine/bin/wine").is_file():
-    # Keep Wine's generated files out of the user's default prefix and the pack.
-    prefix = (ROOT if FROZEN else TOOLS.parent.parent) / "video-prefix"
-    os.environ.update(PATH=str(TOOLS / "wine/bin") + os.pathsep + os.environ["PATH"],
-                      WINEPREFIX=str(prefix), WINEARCH="win64", WINEDEBUG="-all",
-                      WINEDLLOVERRIDES="mscoree,mshtml,winemenubuilder.exe=")
-BINK = TOOLS / "radvideo64.exe"
-if not BINK.is_file():
-    BINK = shutil.which("radvideo64.exe")
-if os.name != "nt" and not (shutil.which("wine") and shutil.which("winepath")):
-    BINK = None
+BINK = core.native_bink()
 MODELS = TOOLS / "models"
 PKG = TOOLS / "pkgtool" / ("PkgTool.exe" if os.name == "nt" else "PkgTool.Core")
 if not PKG.is_file():
@@ -138,8 +128,8 @@ def inspect_chart(chart, data, *, adding=False):
     info = {"title": title, "artist": tags["ARTIST"], "id": song_id, "warnings": [],
             "coop": core.is_duet(song) or chart.name.endswith("[MULTI].txt")}
     for name, key in (("audio", "MP3"), ("cover", "COVER"), ("video", "VIDEO")):
-        # Clearing the prefilled field explicitly opts out of a chart's video.
-        if name == "video" and data.get(name) == "":
+        # Empty optional fields opt out of the chart's media tags.
+        if name in ("cover", "video") and data.get(name) == "":
             info[name] = ""
             continue
         override = str(Path(data[name]).expanduser()) if data.get(name) else None
@@ -158,17 +148,28 @@ def inspect_chart(chart, data, *, adding=False):
     return info
 
 
-def read_pack(pack):
+def read_catalog(pack):
     if not (pack / "name.txt").is_file() or not (pack / "Songs").is_dir():
         raise ValueError("Choose a pack folder containing name.txt and Songs.")
-    catalog = core.catalog_path(pack)
-    if catalog.parent != pack or catalog.is_symlink():
+    path = core.catalog_path(pack)
+    if path.parent != pack or path.is_symlink():
         raise ValueError("The catalog must be inside the pack folder.")
-    songs = core.load_catalog(pack)["songs"]
+    catalog = core.load_catalog(pack)
+    songs = catalog["songs"]
     if not isinstance(songs, list) or any(not isinstance(s, dict) or
-            not re.fullmatch(r"[\w-]+", s.get("id", "")) for s in songs):
+            not isinstance(s.get("id"), str) or not re.fullmatch(r"[\w-]+", s["id"]) for s in songs):
         raise ValueError("Invalid song list or unsafe ID in the catalog.")
-    return {"path": str(pack), "name": pack.name, "songs": songs}
+    return catalog
+
+
+def preview_start(value, audio):
+    try:
+        start = float(value)
+    except ValueError:
+        raise ValueError("Enter the preview start in seconds.") from None
+    if not 0 <= start or round(start, 3) >= core.probe_duration(audio):
+        raise ValueError("Choose a preview start within the audio duration.")
+    return start
 
 
 def add_song(pack, songs, data):
@@ -184,21 +185,18 @@ def add_song(pack, songs, data):
     if not info["audio"]:
         raise ValueError("Select the audio file or set #MP3 in the chart.")
     if data.get("preview-start") not in ("", None):
-        if not 0 <= float(data["preview-start"]) < core.probe_duration(Path(info["audio"])):
-            raise ValueError("Choose a preview start within the audio duration.")
+        preview_start(data["preview-start"], Path(info["audio"]))
     args = ["add", chart, "--pack", pack, f"--id={song_id}"]
     if info["video"]:
         if not BINK:
-            raise ValueError("Bink 2 is unavailable. Use a video-enabled build or clear the video field.")
+            raise ValueError("Bink 2 is unavailable. Use the bundled FFmpeg or unset the video.")
         args.extend(["--video", info["video"], "--bink-exe", BINK])
     else:
-        args.append("--no-video")
+        args.extend(["--no-video", "--video", ""])
     for key in ("genre", "gender", "theme", "difficulty", "transpose", "preview-start"):
         if data.get(key) not in ("", None):
             args.append(f"--{key}={data[key]}")
-    for key in ("audio", "cover"):
-        if info[key]:
-            args.extend([f"--{key}", info[key]])
+    args.extend(["--audio", info["audio"], "--cover", info["cover"]])
     if data.get("coop", info["coop"]):
         args.append("--coop")
     if data.get("no-bonus-notes"):
@@ -214,7 +212,122 @@ def add_song(pack, songs, data):
     return {"log": log + "\n" + project, "id": song_id, "video": info["video"]}
 
 
-def dispatch(action, data, *, config=None, session=None):
+def edit_song(pack, song, data, files, work):
+    for key in ("title", "artist"):
+        value = data.get(key, song[key]).strip()
+        if not value:
+            raise ValueError(f"Enter a song {key}.")
+        song[key] = value
+    for key, choices in (("genre", core.GENRES), ("difficulty", core.DIFFICULTIES),
+                         ("gender", core.GENDERS), ("theme", core.THEMES)):
+        if key in data and data[key] != song.get(key, ""):
+            if data[key] not in choices:
+                raise ValueError(f"Choose a valid {key}.")
+            song[key] = data[key]
+    if "year" in data and str(data["year"]) != str(song.get("year") or ""):
+        if not re.fullmatch(r"[0-9]{4}", str(data["year"])):
+            raise ValueError("Enter a four-digit year.")
+        song["year"] = int(data["year"])
+    for field, key, flag in (("coop", "coopfriendly", "Coop"), ("timeless", "timeless", "Timeless")):
+        if field in data and data[field] != bool(song.get(key)):
+            song[key] = flag if data[field] else ""
+
+    changes = {}
+    audio = files["audio"]
+    if data.get("start") not in ("", None):
+        start = preview_start(data["start"], audio)
+        clip = work / "preview.ogg"
+        core.encode_preview(core.require_ffmpeg(), audio, clip, start)
+        changes[files["audio_preview"]] = clip
+    sources = {}
+    for key in ("cover", "video"):
+        if data.get(key):
+            path = Path(data[key]).expanduser().resolve()
+            if not path.is_file() or path.is_relative_to(pack):
+                raise ValueError(f"Choose a local {key} file outside the pack.")
+            sources[key] = path
+    if "video" in sources:
+        if not BINK:
+            raise ValueError("Bink 2 is unavailable. Use the bundled FFmpeg or unset the video.")
+        video = work / "Songs/videos/video.bk2"
+        video.parent.mkdir(parents=True)
+        core.write_video(BINK, BINK, sources["video"], video, core.probe_duration(audio))
+        changes[files["videos"]] = video
+    elif data.get("remove_video"):
+        changes[files["videos"]] = None
+    cover = work / "cover.png"
+    auto = data.get("auto_cover") or not files["covers"].is_file()
+    if "video" in sources and "cover" not in sources and not auto:
+        # Replace only an exact match for the default placeholder on older imports.
+        core.placeholder_cover(BINK, cover)
+        auto = filecmp.cmp(cover, files["covers"], shallow=False)
+    if "cover" in sources:
+        core.encode_cover(core.require_ffmpeg(), sources["cover"], cover)
+        changes[files["covers"]] = cover
+    elif auto:
+        source = sources.get("video", files["videos"])
+        if data.get("remove_video") or not source.is_file():
+            source = None
+        found = core.auto_cover(core.require_ffmpeg(), audio, source, cover)
+        if not found and data.get("auto_cover"):
+            raise ValueError("Could not extract artwork. Choose a cover image instead.")
+        changes[files["covers"]] = cover
+    return changes
+
+
+def change_song(pack, catalog, data, *, delete):
+    song_id = data["id"]
+    matches = [s for s in catalog["songs"] if s["id"].casefold() == song_id.casefold()]
+    if len(matches) != 1 or matches[0]["id"] != song_id:
+        raise ValueError("Choose a song with a unique ID from this pack.")
+    song = matches[0]
+    files = {sub: pack / "Songs" / sub / template.format(id=song_id)
+             for sub, template in core.SONG_FILES.items()}
+    catalog_file = core.catalog_path(pack)
+    modified = catalog_file.stat().st_mtime_ns
+    stage = pack / "_stage"
+    if any(p.resolve() != p for p in (*files.values(), stage)):
+        raise ValueError("Song files and staging must be inside this pack.")
+    stage.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=stage) as folder:
+        if delete:
+            catalog["songs"].remove(song)
+            changes = dict.fromkeys(files.values())
+        else:
+            changes = edit_song(pack, song, data, files, Path(folder))
+
+        project = pack / "Project.gp4"
+        if core.catalog_path(pack) != catalog_file or catalog_file.stat().st_mtime_ns != modified:
+            raise ValueError("The pack changed during conversion. Reopen it before saving.")
+        changes[catalog_file] = None
+        changes[project] = shutil.copy2(project, Path(folder) / project.name) if project.is_file() else None
+        # Keep originals until both the catalog and Project.gp4 are saved.
+        backup = Path(tempfile.mkdtemp(dir=stage))
+        try:
+            with contextlib.ExitStack() as undo:
+                for i, (path, replacement) in enumerate(changes.items()):
+                    if path.exists():
+                        if not path.is_file():
+                            raise ValueError(f"Expected a file at {path}.")
+                        saved = path.replace(backup / f"{i}-{path.name}")
+                        undo.callback(saved.replace, path)
+                    else:
+                        undo.callback(path.unlink, missing_ok=True)
+                    if replacement:
+                        path.parent.mkdir(exist_ok=True)
+                        replacement.replace(path)
+                core.save_catalog(pack, catalog)
+                run("gp4", pack)
+                undo.pop_all()
+        except BaseException:
+            if any(backup.iterdir()):
+                raise core.BuildError(f"Could not restore all files. Originals are in {backup}.")
+            backup.rmdir()
+            raise
+        shutil.rmtree(backup)
+
+
+def dispatch(action, data, *, session=None):
     if action == "info":
         return {"cwd": str(Path.home() if FROZEN else Path.cwd()), "home": str(Path.home()), "sep": os.sep,
                 "ffmpeg": shutil.which("ffmpeg"),
@@ -246,9 +359,10 @@ def dispatch(action, data, *, config=None, session=None):
         if pack.exists() and (not pack.is_dir() or any(pack.iterdir())):
             raise ValueError("That location is already in use. Choose a new name or open the pack.")
         run("init", pack)
-    current = read_pack(pack)
+    catalog = read_catalog(pack)
+    songs = catalog["songs"]
     if action in ("create", "pack"):
-        return current
+        return {"path": str(pack), "name": pack.name, "songs": songs}
     if action == "check":
         lines = run("check", pack).splitlines()
         report = {"summary": lines.pop(), "issues": [], "warnings": []}
@@ -258,61 +372,56 @@ def dispatch(action, data, *, config=None, session=None):
         return report
     if action in ("preview", "play", "cover"):
         song_id = data["id"]
-        if song_id not in {s["id"] for s in current["songs"]}:
+        if song_id not in {s["id"] for s in songs}:
             raise ValueError("Choose a song from this pack.")
-        path = pack / "Songs" / (f"audio_preview/{song_id}_preview.ogg" if action != "cover"
-                                 else f"covers/{song_id}.png")
+        path = pack / "Songs" / (f"covers/{song_id}.png" if action == "cover" else f"audio/{song_id}.ogg")
         if not path.resolve().is_relative_to(pack):
             raise ValueError("The media must be inside this pack.")
         if action == "play":
-            return play_song(pack, song_id, path, config, session)
+            return play_song(pack, song_id, path, session)
         return path.read_bytes()
-    if action in ("gp4", "add", "build"):
+    if action in ("gp4", "add", "edit", "delete", "build"):
         if any(p.is_symlink() for p in pack.rglob("*")):
             raise ValueError("Remove symbolic links from the pack before writing to it.")
         if action == "add":
-            return add_song(pack, current["songs"], data)
+            return add_song(pack, songs, data)
+        if action in ("edit", "delete"):
+            change_song(pack, catalog, data, delete=action == "delete")
+            return {"path": str(pack), "name": pack.name, "songs": songs}
         if action == "build":
-            if not current["songs"] or dispatch("check", data)["issues"]:
+            if not songs or dispatch("check", data)["issues"]:
                 raise ValueError("Add songs and resolve missing files before packaging.")
             return package_pack.build(PKG, pack, run)
         return {"log": run("gp4", pack)}
     raise ValueError("Unknown operation.")
 
 
-def preview_config(config, pack, song_id):
-    # Never put local source paths into the GP4 or the song catalog.
-    key = hashlib.sha256(os.fsencode(pack / song_id)).hexdigest()
-    return config / "previews" / (key + ".json")
-
-
-def play_song(pack, song_id, path, config, session):
-    prefs = {}
-    if config:
-        with contextlib.suppress(OSError, ValueError):
-            item = json.loads(preview_config(config, pack, song_id).read_text(encoding="utf-8"))
-            if isinstance(item, dict) and item.get("clip") == path.stat().st_mtime_ns:
-                prefs = item
+def play_song(pack, song_id, path, session):
+    duration = round(1000 * core.probe_duration(path))
+    if duration <= 0:
+        raise core.BuildError("The song contains no audio.")
+    video = pack / "Songs/videos" / f"{song_id}.bk2"
+    if not video.resolve().is_relative_to(pack):
+        raise ValueError("The video must be inside this pack.")
     try:
-        result = preview.describe(pack, song_id, prefs.get("start"))
+        result = preview.describe(pack, song_id, duration)
     except (OSError, ValueError, core.BuildError):
-        result = {"offset": 0, "notes": [], "status": "Chart unavailable. Playing audio only."}
-    if session and (pack / "Songs/videos" / (song_id + ".bk2")).is_file() and "status" not in result:
-        source = Path(prefs.get("video") or "")
+        result = {"notes": [], "status": "Chart unavailable. Playing audio only."}
+    result["duration"] = duration
+    preview.play(path)
+    if session and video.is_file() and "status" not in result:
         try:
-            if not source.is_file():
-                raise FileNotFoundError
             frames = session / "frames"
             frames.mkdir()
-            result["frames"] = preview.frames(source, frames, result["offset"])
-            result["status"] = "Video from the original source · Audio and notes from the pack"
+            result["frames"] = preview.frames(video, frames, duration)
         except (OSError, core.BuildError, subprocess.SubprocessError):
-            result["status"] = "Source video unavailable. Showing the chart over black."
-    result["duration"] = round(1000 * preview.play(path))
+            result["status"] = "Video unavailable. Showing the chart over black."
+    if result["notes"] and not any(n["text"].strip(" ♪") for n in result["notes"]):
+        result["status"] = "This chart has no lyrics. Import a chart with words to see them here."
     return result
 
 
-def desktop(action, data, *, config=None, session=None):
+def desktop(action, data, *, session=None):
     """Translate the native forms to the same operations as the converter."""
     if session:
         preview.stop()
@@ -322,8 +431,17 @@ def desktop(action, data, *, config=None, session=None):
         if not session:
             preview.stop()
         return {}
+    if action in ("credit-song", "credit-curator"):
+        import webbrowser
+        kind = action.removeprefix("credit-")
+        key = data["credit"][kind]
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", key):
+            raise ValueError("Invalid Unison credit.")
+        if not webbrowser.open(f"https://unison.betterlyrics.org/{kind}/{key}"):
+            raise ValueError("Could not open the link in your browser.")
+        return {}
     if action == "play":
-        return dispatch(action, data, config=config, session=session)
+        return dispatch(action, data, session=session)
     if action in ("create", "pack"):
         if not data["location"].strip():
             raise ValueError("Choose a pack folder.")
@@ -346,19 +464,11 @@ def desktop(action, data, *, config=None, session=None):
     elif action == "add":
         song = dict(data, **{"preview-start": data["start"], "no-bonus-notes": not data["bonus"]})
     if action in ("add", "batch"):
-        added = dispatch("add", song)
-        if config:
-            pack = Path(data["pack"]).expanduser().resolve()
-            dest = preview_config(config, pack, added["id"])
-            clip = pack / "Songs/audio_preview" / (added["id"] + "_preview.ogg")
-            with contextlib.suppress(OSError):
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text(json.dumps({"video": added["video"], "start": song.get("preview-start") or None,
-                                            "clip": clip.stat().st_mtime_ns}), encoding="utf-8")
+        dispatch("add", song)
         if action == "batch":
             return {}
-    if action in ("pack", "create", "add", "refresh"):
-        pack = dispatch(action if action in ("create", "pack") else "pack", data)
+    if action in ("pack", "create", "add", "refresh", "edit", "delete"):
+        pack = dispatch("pack" if action in ("add", "refresh") else action, data)
         for song in pack["songs"]:
             video = Path(pack["path"]) / "Songs/videos" / (song["id"] + ".bk2")
             song["video"] = video.is_file()
@@ -370,7 +480,8 @@ def desktop(action, data, *, config=None, session=None):
         return dict(result["song"], chart=result["chart"])
     if action == "autochart":
         result = dispatch(action, data)
-        return {"lines": result["chart"].splitlines(), "status": f'{result["notes"]} notes · {result["bpm"]} BPM · {result["words"]} words · {result["status"]}'}
+        return {"lines": result["chart"].splitlines(), "credit": result.get("credit", {}),
+                "status": f'{result["notes"]} notes · {result["bpm"]} BPM · {result["words"]} words · {result["status"]}'}
     if action == "compare":
         result = dispatch(action, data)
         return {"status": f'{result["f1"]}% note F1 · {result["matched"]} matched · {result["detected"]} detected · {result["reference"]} reference notes'}
@@ -399,7 +510,8 @@ def main():
     initial = {"home": info["home"], "recent": recent[:6],
                **{k: bool(info[k]) for k in ("autochart", "pkg", "bink", "ffmpeg")}}
     # One private working directory per window. The UI polls only during a job.
-    with tempfile.TemporaryDirectory(prefix="singpack-") as folder:
+    with tempfile.TemporaryDirectory(prefix="singpack-") as folder, contextlib.ExitStack() as cleanup:
+        cleanup.callback(preview.stop)
         root = Path(folder)
         (root / "start.json").write_text(json.dumps(initial), encoding="utf-8")
         with subprocess.Popen([ui], cwd=root, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL) as child:
@@ -413,7 +525,7 @@ def main():
                 if last:
                     last.unlink(missing_ok=True)
                 try:
-                    result = desktop(action, request["form"], config=settings.parent, session=root)
+                    result = desktop(action, request["form"], session=root)
                     if action in ("create", "pack", "clear"):
                         if action == "clear":
                             recent = []

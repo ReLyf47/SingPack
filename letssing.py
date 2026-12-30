@@ -31,16 +31,27 @@ import sys
 import tempfile
 import time
 import unicodedata
+from bisect import bisect_right
 from pathlib import Path
 
 # ---------------------------------------------------------------- constants
 
 VIDEO_W, VIDEO_H, VIDEO_FPS = 1280, 720, 25
+VIDEO_COLOR, VIDEO_BITRATE = "0x1A1A2E", 100000
 AUDIO_RATE, AUDIO_CHANNELS = 48000, 2
 COVER_SIZE = 512
 PREVIEW_SECONDS = 30
 
-SUBDIRS = ("audio", "audio_preview", "beats", "covers", "videos", "vxla", "vxla_feat")
+SONG_FILES = {
+    "audio": "{id}.ogg",
+    "audio_preview": "{id}_preview.ogg",
+    "beats": "{id}.json",
+    "covers": "{id}.png",
+    "videos": "{id}.bk2",
+    "vxla": "{id}.vxla",
+    "vxla_feat": "{id}_feat.vxla",
+}
+SUBDIRS = tuple(SONG_FILES)
 
 GENDERS = ("Women", "Men", "Both")
 DIFFICULTIES = ("VeryEasy", "Easy", "Medium", "Hard", "VeryHard")
@@ -182,36 +193,35 @@ def build_pages(notes: list[dict], breaks: list[int], clock, song_end: float):
             if boundaries[i + 1] > boundaries[i]]
 
 
-def render_lyrics(notes: list[dict], breaks: list[int]) -> list[str]:
+def render_lyrics(notes: list[dict], breaks: list[int]) -> list[str | None]:
     """Convert UltraStar syllable spacing to the Let's Sing convention.
 
     UltraStar marks a new word with a *leading* space on the syllable, and some
     writers use a trailing space instead. Let's Sing only ever uses a trailing
     space, and never puts one on the last syllable of a displayed line -- both
     verified against the retail French pack, 0 leading spaces in 355 syllables
-    and 0 trailing spaces on 60 line endings.
+    and 0 trailing spaces on 60 line endings. None extends a held syllable.
     """
     ordered = sorted(breaks)
-
-    def page_of(note: dict) -> int:
-        page = 0
-        for beat in ordered:
-            if note["start"] >= beat:
-                page += 1
-        return page
-
-    def starts_word(i: int) -> bool:
-        if i == 0:
-            return True
-        return notes[i]["text"].startswith(" ") or notes[i - 1]["text"].endswith(" ")
-
+    pages = [bisect_right(ordered, note["start"]) for note in notes]
     out = []
+    syllable = 0
     for i, note in enumerate(notes):
         text = note["text"].strip()
-        following = i + 1 < len(notes)
-        if following and starts_word(i + 1) and page_of(notes[i + 1]) == page_of(note):
-            text += " "
+        if text in ("~", r"\~"):
+            if not i or notes[i - 1]["kind"] == "F":
+                text = "♪"
+            elif pages[i] != pages[i - 1]:
+                text = out[syllable]
+            else:
+                text = None
+        if text is not None:
+            syllable = i
         out.append(text)
+        if i + 1 == len(notes) or pages[i + 1] != pages[i]:
+            out[syllable] = out[syllable].rstrip()
+        elif notes[i + 1]["text"].startswith(" ") or note["text"].endswith(" "):
+            out[syllable] = out[syllable].rstrip() + " "
     return out
 
 
@@ -261,11 +271,14 @@ def build_voice(notes: list[dict], breaks: list[int], clock, song_end: float,
             notes_full.append((t1, t2, f"#p{midi}#.-"))
             continue
 
-        lyrics.append((t1, t2, rendered[index]))
+        lyric_start, text = t1, rendered[index]
+        if text is None:
+            lyric_start, _, text = lyrics.pop()
+        lyrics.append((lyric_start, t2, text))
         # '#h' highlights a lyric as a bonus note, worth extra points when hit.
         # UltraStar calls these golden notes: '*' sung, 'G' rapped.
         suffix = "#h" if (bonus_notes and note["kind"] in ("*", "G")) else ""
-        notes_full.append((t1, t2, f"#p{midi}#.{rendered[index].strip()}{suffix}"))
+        notes_full.append((t1, t2, f"#p{midi}#.{text.strip()}{suffix}"))
 
     return build_pages(notes, breaks, clock, song_end), lyrics, notes_full
 
@@ -347,7 +360,7 @@ def build_beats(song_id: str, bpm: float, duration: float) -> dict:
 # ------------------------------------------------------------------ media
 
 
-def run(cmd: list[str]) -> None:
+def run(cmd: list[str]) -> bytes:
     # stdin=DEVNULL matters: ffmpeg reads stdin, and inside a `find | while read`
     # loop it eats the caller's input, corrupting every other iteration.
     result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -355,6 +368,7 @@ def run(cmd: list[str]) -> None:
     if result.returncode != 0:
         tail = result.stdout.decode("utf-8", "replace").strip().splitlines()[-15:]
         raise BuildError("command failed: " + " ".join(cmd) + "\n" + "\n".join(tail))
+    return result.stdout
 
 
 def require_ffmpeg() -> str:
@@ -394,15 +408,73 @@ def encode_audio(ffmpeg: str, src: Path, dst: Path) -> None:
 
 
 def encode_preview(ffmpeg: str, src: Path, dst: Path, start: float) -> None:
-    run([ffmpeg, "-y", "-ss", f"{start:.3f}", "-t", str(PREVIEW_SECONDS),
+    run([ffmpeg, "-y", "-abort_on", "empty_output", "-ss", f"{start:.3f}", "-t", str(PREVIEW_SECONDS),
          "-i", str(src), "-vn", "-c:a", "libvorbis", "-ar", str(AUDIO_RATE),
          "-ac", str(AUDIO_CHANNELS), "-q:a", "4", str(dst)])
 
 
-def encode_cover(ffmpeg: str, src: Path, dst: Path) -> None:
+def encode_cover(ffmpeg: str, src: Path, dst: Path, stream: str = "0:v:0", start: int = 0) -> None:
     scale = (f"scale={COVER_SIZE}:{COVER_SIZE}:force_original_aspect_ratio=increase,"
              f"crop={COVER_SIZE}:{COVER_SIZE}")
-    run([ffmpeg, "-y", "-i", str(src), "-vf", scale, "-pix_fmt", "rgb24", str(dst)])
+    seek = ["-ss", str(start)] if start else []
+    run([ffmpeg, "-y", "-abort_on", "empty_output", "-protocol_whitelist", "file",
+         *seek, "-i", str(src), "-map", stream, "-vf", scale, "-frames:v", "1",
+         "-pix_fmt", "rgb24", str(dst)])
+
+
+def placeholder_cover(ffmpeg: str, dst: Path, color: str = VIDEO_COLOR) -> None:
+    run([ffmpeg, "-y", "-f", "lavfi", "-i", f"color=c={color}:s={COVER_SIZE}x{COVER_SIZE}",
+         "-frames:v", "1", "-pix_fmt", "rgb24", str(dst)])
+
+
+def auto_cover(ffmpeg: str, audio: Path, video: Path | None, dst: Path,
+               color: str = VIDEO_COLOR) -> bool:
+    """Prefer embedded artwork, then a video frame. Return False for a solid cover."""
+    # An MP4 audio source may also have a regular video stream before its cover.
+    mp4 = audio.suffix.lower() == ".mp4"
+    art = "0:v:disp:attached_pic:0" if mp4 else "0:v:0"
+    if mp4 and not video:
+        video = audio
+    # Skip opening fades when possible, but accept short clips too.
+    for source, stream, start in ((audio, art, 0), (video, "0:V:0", 5), (video, "0:V:0", 0)):
+        if source and source.is_file():
+            try:
+                encode_cover(ffmpeg, source, dst, stream, start)
+                return True
+            except BuildError:
+                continue
+    placeholder_cover(ffmpeg, dst, color)
+    return False
+
+
+def native_bink() -> str | None:
+    """Stock FFmpeg lacks the Bink 2 encoder provided by Mobipeg."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        try:
+            encoders = run([ffmpeg, "-hide_banner", "-encoders"])
+        except (OSError, BuildError):
+            return None
+        if b" bink2video " in encoders:
+            return ffmpeg
+    return None
+
+
+def encode_native(ffmpeg, src, dst, duration, color, bitrate):
+    frames = max(1, round(duration * VIDEO_FPS))
+    source = (["-i", str(src)] if src else
+              ["-f", "lavfi", "-i", f"color=c={color}:s={VIDEO_W}x{VIDEO_H}:r={VIDEO_FPS}"])
+    scale = (f"fps={VIDEO_FPS},scale={VIDEO_W}:{VIDEO_H}:force_original_aspect_ratio=decrease:"
+             f"out_range=full,pad={VIDEO_W}:{VIDEO_H}:(ow-iw)/2:(oh-ih)/2")
+    progress = run([ffmpeg, "-y", "-xerror", "-v", "error", "-progress", "pipe:1", *source,
+                    "-map", "0:V:0", "-vf", scale, "-frames:v", str(frames), "-an",
+                    "-pix_fmt", "yuv420p", "-color_range", "pc", "-c:v", "bink2video",
+                    "-b:v", str(bitrate * 8), "-f", "bink2", str(dst)])
+    # Shorter sources end before the audio. Check the header against actual output.
+    counts = re.findall(rb"^frame=\s*(\d+)", progress, re.M)
+    if not counts or not 0 < int(counts[-1]) <= frames or b"progress=end" not in progress:
+        raise BuildError("FFmpeg did not finish encoding Bink 2 video.")
+    return int(counts[-1])
 
 
 def stage_frames(ffmpeg: str, src: Path | None, stage: Path,
@@ -477,16 +549,22 @@ def encode_bink(bink_exe: str, spec: str, dst: Path, bitrate: int) -> None:
         raise BuildError("Bink 2 produced no video. Check available disk space and the encoder window.")
 
 
-def write_video(ffmpeg, bink_exe, src, dst, duration, args):
+def write_video(ffmpeg, bink_exe, src, dst, duration, color=VIDEO_COLOR, bitrate=VIDEO_BITRATE):
     """Publish a video only after the encoder has finalized the complete file."""
     stage = dst.parents[2] / "_stage"
     stage.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=stage) as folder:
         temp = Path(folder) / "video.bk2"
-        spec, frames = stage_frames(ffmpeg, src, Path(folder), duration, args.video_color)
-        bitrate = args.video_bitrate if src else min(args.video_bitrate, 20000)
+        if not src:
+            bitrate = min(bitrate, 20000)
+        if bitrate <= 0:
+            raise BuildError("Video bitrate must be positive.")
+        if Path(bink_exe).stem.lower() == "ffmpeg":
+            frames = encode_native(bink_exe, src, temp, duration, color, bitrate)
+        else:
+            spec, frames = stage_frames(ffmpeg, src, Path(folder), duration, color)
+            encode_bink(bink_exe, spec, temp, bitrate)
         print(f"    {frames} frames -> Bink 2 at {bitrate // 1000} KB/s")
-        encode_bink(bink_exe, spec, temp, bitrate)
         with temp.open("rb") as stream:
             header = stream.read(36)
         size = temp.stat().st_size
@@ -707,12 +785,13 @@ def cmd_add(args) -> int:
         if video_src is None:
             print(f"[{song_id}] no source video, left as is")
             return 0
-        bink_exe = args.bink_exe or shutil.which("radvideo64.exe")
+        bink_exe = args.bink_exe or native_bink() or shutil.which("radvideo64.exe")
         if not bink_exe:
             raise BuildError("--video-only needs --bink-exe")
         duration = probe_duration(existing_audio)
         print(f"[{song_id}] video")
-        write_video(require_ffmpeg(), bink_exe, video_src, bk2, duration, args)
+        write_video(require_ffmpeg(), bink_exe, video_src, bk2, duration,
+                    args.video_color, args.video_bitrate)
         return 0
 
     ffmpeg = require_ffmpeg()
@@ -720,8 +799,8 @@ def cmd_add(args) -> int:
                  or resolve_asset(tags, "AUDIO", txt, None))
     if audio_src is None:
         raise BuildError("no audio file: set #MP3 in the .txt or pass --audio")
-    cover_src = resolve_asset(tags, "COVER", txt, args.cover)
-    video_src = resolve_asset(tags, "VIDEO", txt, args.video)
+    cover_src = resolve_asset(tags, "COVER", txt, args.cover) if args.cover != "" else None
+    video_src = resolve_asset(tags, "VIDEO", txt, args.video) if args.video != "" else None
 
     duration = probe_duration(audio_src)
     song_end = song_length(song, tags, clock, duration)
@@ -738,7 +817,9 @@ def cmd_add(args) -> int:
         for sub in SUBDIRS:
             (songs / sub).mkdir(parents=True)
 
-        bink_exe = args.bink_exe or shutil.which("radvideo64.exe")
+        bink_exe = args.bink_exe
+        if not args.no_video and not bink_exe:
+            bink_exe = (native_bink() if video_src else None) or shutil.which("radvideo64.exe")
         if args.no_video:
             print("  video: skipped")
         elif not bink_exe:
@@ -746,7 +827,7 @@ def cmd_add(args) -> int:
         else:
             print("  video" + ("" if video_src else f"  (solid {args.video_color})"))
             write_video(ffmpeg, bink_exe, video_src, songs / "videos" / f"{song_id}.bk2",
-                        duration, args)
+                        duration, args.video_color, args.video_bitrate)
 
         print("  audio")
         encode_audio(ffmpeg, audio_src, songs / "audio" / f"{song_id}.ogg")
@@ -763,10 +844,10 @@ def cmd_add(args) -> int:
         if cover_src:
             encode_cover(ffmpeg, cover_src, cover_dst)
         else:
-            run([ffmpeg, "-y", "-f", "lavfi",
-                 "-i", f"color=c={args.video_color}:s={COVER_SIZE}x{COVER_SIZE}",
-                 "-frames:v", "1", "-pix_fmt", "rgb24", str(cover_dst)])
-            print("    no #COVER, wrote a solid placeholder")
+            if video_src and not args.video and not video_src.resolve().is_relative_to(txt.parent.resolve()):
+                video_src = None
+            if not auto_cover(ffmpeg, audio_src, video_src, cover_dst, args.video_color):
+                print("    no artwork or usable video, wrote a solid placeholder")
 
         print("  vxla" + ("  (P2 -> the *2 layers of _feat)" if duet
                           else "  (_feat second-voice layers left empty)"))
@@ -885,19 +966,10 @@ def cmd_check(args) -> int:
     pack = Path(args.pack_dir)
     catalog = load_catalog(pack)
     songs = pack / "Songs"
-    expected = {
-        "audio": "{id}.ogg",
-        "audio_preview": "{id}_preview.ogg",
-        "beats": "{id}.json",
-        "covers": "{id}.png",
-        "videos": "{id}.bk2",
-        "vxla": "{id}.vxla",
-        "vxla_feat": "{id}_feat.vxla",
-    }
     problems = 0
     for entry in catalog["songs"]:
         missing = [f"{sub}/{tpl.format(id=entry['id'])}"
-                   for sub, tpl in expected.items()
+                   for sub, tpl in SONG_FILES.items()
                    if not (songs / sub / tpl.format(id=entry["id"])).exists()]
         if missing:
             problems += 1
@@ -948,18 +1020,17 @@ def main(argv=None) -> int:
     p.add_argument("--replace", action="store_true",
                    help="overwrite a song already in the pack with this id")
     p.add_argument("--audio", help="override #MP3")
-    p.add_argument("--cover", help="override #COVER")
+    p.add_argument("--cover", help="override #COVER (pass an empty string to use embedded art or a video frame)")
     p.add_argument("--video", help="override #VIDEO")
     p.add_argument("--preview-start", type=float,
                    help="preview start in seconds (default: first sung note)")
-    p.add_argument("--video-color", default="0x1A1A2E",
+    p.add_argument("--video-color", default=VIDEO_COLOR,
                    help="background colour when there is no video (default: 0x1A1A2E)")
-    p.add_argument("--video-bitrate", type=int, default=100000,
+    p.add_argument("--video-bitrate", type=int, default=VIDEO_BITRATE,
                    help="Bink data rate in bytes per second; retail videos run at "
                         "300000 (47 MB a song), the default 100000 gives ~20 MB")
     p.add_argument("--bink-exe",
-                   help="path to RAD Video Tools' radvideo64.exe; run through "
-                        "wine automatically when not on Windows")
+                   help="path to Mobipeg's ffmpeg or the legacy RAD radvideo64.exe")
     p.add_argument("--no-video", action="store_true",
                    help="ship no background video at all; keeps a song near 5 MB "
                         "instead of 55 MB, but the game may require one")

@@ -125,7 +125,9 @@ runs every word of a song together.
 
 Measured over the retail French pack: 0 leading spaces in 355 syllables, and 0
 trailing spaces across 60 line endings. `render_lyrics` in `letssing.py`
-normalises either input convention onto this one.
+normalises either input convention onto this one. A standalone `~` or `\~`
+holds the previous syllable. Within a page, the lyric interval extends across
+those pitches while `notes_full` keeps every scored note.
 
 ### `notes_full` values
 
