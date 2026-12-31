@@ -19,6 +19,7 @@ from numpy.lib.stride_tricks import sliding_window_view
 
 import letssing as core
 import lyrics_providers
+import media_formats
 
 RATE = 16000
 SEP_RATE = 44100
@@ -92,24 +93,25 @@ def _resample_f32(mono_f32: np.ndarray, src_rate: int, dst_rate: int) -> np.ndar
 def decode_stems(audio, models, isolate, *, progress=None):
     """Single FFmpeg decode + parallel overlapped Spleeter returning (vocal_16k, accomp_env, raw_env)."""
     ffmpeg = core.require_ffmpeg()
-    if not isolate:
+    with media_formats.staged_audio(Path(audio), ffmpeg) as ready:
+        if not isolate:
+            if progress:
+                progress(0.15, "Decoding audio", "Skipping vocal separation")
+            raw = subprocess.check_output(
+                [ffmpeg, "-v", "error", "-i", str(ready), "-map", "0:a:0", "-vn",
+                 "-ac", "1", "-ar", str(RATE), "-f", "f32le", "pipe:1"],
+                stdin=subprocess.DEVNULL,
+            )
+            return np.frombuffer(raw, dtype="<f4").copy(), None, None
+
+        import sherpa_onnx as so
         if progress:
-            progress(0.15, "Decoding audio", "Skipping vocal separation")
+            progress(0.08, "Decoding audio", "Preparing stereo waveform for separation")
         raw = subprocess.check_output(
-            [ffmpeg, "-v", "error", "-i", str(audio), "-vn",
-             "-ac", "1", "-ar", str(RATE), "-f", "f32le", "pipe:1"],
+            [ffmpeg, "-v", "error", "-i", str(ready), "-map", "0:a:0", "-vn",
+             "-ac", "2", "-ar", str(SEP_RATE), "-f", "f32le", "pipe:1"],
             stdin=subprocess.DEVNULL,
         )
-        return np.frombuffer(raw, dtype="<f4").copy(), None, None
-
-    import sherpa_onnx as so
-    if progress:
-        progress(0.08, "Decoding audio", "Preparing stereo waveform for separation")
-    raw = subprocess.check_output(
-        [ffmpeg, "-v", "error", "-i", str(audio), "-vn",
-         "-ac", "2", "-ar", str(SEP_RATE), "-f", "f32le", "pipe:1"],
-        stdin=subprocess.DEVNULL,
-    )
     stereo = np.frombuffer(raw, dtype="<f4").reshape(-1, 2).T.copy()
     total_samples = stereo.shape[1]
     if total_samples < SEP_RATE // 10:
@@ -930,21 +932,24 @@ def render(notes, audio, title, artist, bpm, *, line_breaks=None, no_lyrics=Fals
 
 
 def audio_tags(audio):
-    """Vorbis stores metadata on the audio stream, while MP3 usually uses format tags."""
-    if not audio.is_file() or audio.suffix.lower() not in (".mp3", ".wav", ".ogg", ".flac", ".m4a"):
-        raise ValueError("Choose a local MP3, WAV, Ogg, FLAC or M4A file.")
-    if not shutil.which("ffprobe"):
-        return {}
-    result = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "a:0",
-         "-show_entries", "format_tags:stream_tags", "-of", "json", str(audio)],
-        capture_output=True, stdin=subprocess.DEVNULL,
-    )
-    if result.returncode:
-        return {}
-    info = json.loads(result.stdout)
-    return {k.lower(): v for section in [*info.get("streams", []), info.get("format", {})]
-            for k, v in section.get("tags", {}).items() if isinstance(v, str)}
+    """Read metadata tags from any local audio or video-with-audio format."""
+    if not audio.is_file():
+        raise ValueError("Choose a local audio file.")
+    ffmpeg = shutil.which("ffmpeg")
+    probe = media_formats.find_ffprobe(ffmpeg)
+    if probe:
+        info = media_formats._ffprobe_json(probe, audio)
+        if info and any(s.get("codec_type") == "audio" for s in info.get("streams") or []):
+            return {
+                k.lower(): v
+                for section in [*(info.get("streams") or []), info.get("format") or {}]
+                for k, v in (section.get("tags") or {}).items()
+                if isinstance(v, str)
+            }
+    fb = media_formats.probe_fallback_audio(audio, ffmpeg)
+    if fb:
+        return {k.lower(): str(v) for k, v in (fb.get("tags") or {}).items() if v}
+    return {}
 
 
 def local_lyrics(audio, tags=None, duration=1200):

@@ -18,7 +18,7 @@ jobs:
     steps:
       - name: Install build tools
         run: |
-          pacman -Syu --needed --noconfirm git patch uv unzip dotnet-sdk-10.0 cmake ninja nasm musl \
+          pacman -Syu --needed --noconfirm git patch uv unzip dotnet-sdk-10.0 cmake meson ninja nasm musl \
             mingw-w64-gcc clang lld wayland wayland-protocols libxkbcommon libxcb freetype2 \
             harfbuzz fontconfig wine imagemagick librsvg msitools xorg-server-xvfb xorg-xauth
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,8 +45,8 @@ jobs:
           bash scripts/ffmpeg.sh windows
           bash scripts/ui.sh
           bash scripts/ui-windows.sh
-      - name: Check search and download offline
-        run: python -m unittest test_downloader test_lyrics test_autochart test_studio
+      - name: Check search, download and universal formats offline
+        run: python -m unittest test_downloader test_lyrics test_autochart test_studio test_formats
       - name: Check lyric sources and romanization offline
         run: |
           python - <<'PY'

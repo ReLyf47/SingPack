@@ -59,7 +59,7 @@ def freeze():
 def installer():
     wix = ET.fromstring("""
     <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-      <Product Id="*" Name="SingPack" Manufacturer="SingPack" Version="1.3.0" Language="1033"
+      <Product Id="*" Name="SingPack" Manufacturer="SingPack" Version="1.4.0" Language="1033"
                UpgradeCode="C48CBACB-B7A1-4370-A726-5F270456B022">
         <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser"/>
         <Media Id="1" Cabinet="SingPack.cab" EmbedCab="yes"/>
@@ -99,7 +99,7 @@ def installer():
 
 def package():
     for required in ("tools/singpack-ui.exe", "numpy-2.2.6.dist-info/LICENSE.txt", "tools/pkgtool/PkgTool.exe",
-                     "tools/ffmpeg.exe", "tools/ffprobe.exe", "tools/models/vocals.fp16.onnx",
+                     "tools/ffmpeg.exe", "tools/ffprobe.exe", "tools/xmp-decode.exe", "tools/models/vocals.fp16.onnx",
                      "tools/models/accompaniment.fp16.onnx", "tools/models/tiny-encoder.int8.onnx",
                      "tools/models/tiny-decoder.int8.onnx", "tools/models/tiny-tokens.txt"):
         path = APP / "_internal" / required

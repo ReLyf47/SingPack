@@ -38,6 +38,8 @@ from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import media_formats
+
 # ---------------------------------------------------------------- constants
 
 VIDEO_W, VIDEO_H, VIDEO_FPS = 1280, 720, 25
@@ -498,51 +500,56 @@ def require_ffmpeg() -> str:
 
 
 def probe_duration(path: Path) -> float:
-    """Audio length in seconds, via ffprobe if present, else ffmpeg."""
-    probe = shutil.which("ffprobe")
+    """Audio/media length in seconds across all FFmpeg and fallback formats."""
+    ffmpeg = shutil.which("ffmpeg")
+    probe = media_formats.find_ffprobe(ffmpeg)
     if probe:
-        out = subprocess.run(
-            [probe, "-v", "error", "-show_entries", "format=duration",
-             "-of", "default=nw=1:nk=1", str(path)],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            stdin=subprocess.DEVNULL)
-        try:
-            return float(out.stdout.decode().strip())
-        except ValueError:
-            pass
-    out = subprocess.run([require_ffmpeg(), "-i", str(path)],
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         stdin=subprocess.DEVNULL)
-    match = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)",
-                      out.stdout.decode("utf-8", "replace"))
-    if not match:
-        raise BuildError(f"cannot read duration of {path}")
-    h, m, s = match.groups()
-    return int(h) * 3600 + int(m) * 60 + float(s)
+        extra = ["-f", "bink"] if path.suffix.lower() in (".bk2", ".bik") else None
+        info = media_formats._ffprobe_json(probe, path, extra_args=extra)
+        dur = media_formats.extract_duration_from_probe(info, "audio")
+        if dur is not None:
+            return dur
+    if ffmpeg:
+        out = subprocess.run([ffmpeg, "-i", str(path)],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL)
+        match = re.search(r"Duration: (\d+):(\d+):(\d+\.\d+)",
+                          out.stdout.decode("utf-8", "replace"))
+        if match:
+            h, m, s = match.groups()
+            val = int(h) * 3600 + int(m) * 60 + float(s)
+            if val > 0:
+                return val
+        # Raw/VBR/elementary bitstreams may omit container duration: decode to null to measure exact length.
+        if media_formats.can_ffmpeg_decode_stream(ffmpeg, path, "audio"):
+            measured = [0.0]
+            code, _end, _f, _err = _run_ffmpeg_progress(
+                [ffmpeg, "-v", "error", "-progress", "pipe:1", "-i", str(path),
+                 "-map", "0:a:0", "-vn", "-f", "null", "-"],
+                lambda _fr, t: measured.__setitem__(0, max(measured[0], t)),
+            )
+            if code == 0 and measured[0] > 0:
+                return measured[0]
+    fb = media_formats.probe_fallback_audio(path, ffmpeg)
+    if fb and fb.get("duration") and float(fb["duration"]) > 0:
+        return float(fb["duration"])
+    if ffmpeg:
+        with media_formats.staged_audio(path, ffmpeg) as ready:
+            if ready != path:
+                return probe_duration(ready)
+    raise BuildError(f"cannot read duration of {path}")
 
 
 def probe_video_duration(path: Path, ffmpeg: str | None = None) -> float | None:
-    """Video stream length in seconds if ffprobe can determine it."""
-    probe = None
-    if ffmpeg:
-        sibling = Path(ffmpeg).with_name("ffprobe" + Path(ffmpeg).suffix)
-        if sibling.is_file():
-            probe = str(sibling)
-    probe = probe or shutil.which("ffprobe")
-    if not probe:
-        return None
-    for entries in ("stream=duration", "format=duration"):
-        out = subprocess.run(
-            [probe, "-v", "error", "-select_streams", "V:0", "-show_entries", entries,
-             "-of", "default=nw=1:nk=1", str(path)],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
-        try:
-            value = float(out.stdout.decode().strip().splitlines()[0])
-            if value > 0 and math.isfinite(value):
-                return value
-        except (ValueError, IndexError):
-            continue
-    return None
+    """Video stream length in seconds if ffprobe or fallback probe can determine it."""
+    probe = media_formats.find_ffprobe(ffmpeg)
+    if probe:
+        extra = ["-f", "bink"] if path.suffix.lower() in (".bk2", ".bik") else None
+        info = media_formats._ffprobe_json(probe, path, extra_args=extra)
+        dur = media_formats.extract_duration_from_probe(info, "video")
+        if dur is not None:
+            return dur
+    return media_formats.probe_fallback_video_duration(path, ffmpeg)
 
 
 def _run_ffmpeg_progress(cmd: list[str], on_progress=None):
@@ -587,33 +594,55 @@ def _run_ffmpeg_progress(cmd: list[str], on_progress=None):
 
 def encode_audio(ffmpeg: str, src: Path, dst: Path, duration: float | None = None,
                  progress=None) -> None:
-    cmd = [ffmpeg, "-y", "-v", "error", "-i", str(src), "-vn", "-c:a", "libvorbis",
-           "-ar", str(AUDIO_RATE), "-ac", str(AUDIO_CHANNELS), "-q:a", "5", str(dst)]
-    if not progress or not duration or duration <= 0:
-        run(cmd)
-        return
-    cmd = [ffmpeg, "-y", "-v", "error", "-progress", "pipe:1", *cmd[4:]]
-    code, _, _, err = _run_ffmpeg_progress(
-        cmd, lambda _f, t: progress(min(1.0, t / duration), f"{min(t, duration):.0f}s / {duration:.0f}s"))
-    if code != 0:
-        tail = err.splitlines()[-15:]
-        raise BuildError("command failed: " + " ".join(cmd) + "\n" + "\n".join(tail))
-    progress(1.0, f"{duration:.0f}s / {duration:.0f}s")
+    with media_formats.staged_audio(src, ffmpeg) as ready:
+        cmd = [ffmpeg, "-y", "-v", "error", "-i", str(ready), "-map", "0:a:0", "-vn",
+               "-c:a", "libvorbis", "-ar", str(AUDIO_RATE), "-ac", str(AUDIO_CHANNELS),
+               "-q:a", "5", str(dst)]
+        if not progress or not duration or duration <= 0:
+            run(cmd)
+            return
+        cmd = [ffmpeg, "-y", "-v", "error", "-progress", "pipe:1", *cmd[4:]]
+        code, _, _, err = _run_ffmpeg_progress(
+            cmd, lambda _f, t: progress(min(1.0, t / duration), f"{min(t, duration):.0f}s / {duration:.0f}s"))
+        if code != 0:
+            tail = err.splitlines()[-15:]
+            raise BuildError("command failed: " + " ".join(cmd) + "\n" + "\n".join(tail))
+        progress(1.0, f"{duration:.0f}s / {duration:.0f}s")
 
 
 def encode_preview(ffmpeg: str, src: Path, dst: Path, start: float) -> None:
-    run([ffmpeg, "-y", "-abort_on", "empty_output", "-ss", f"{start:.3f}", "-t", str(PREVIEW_SECONDS),
-         "-i", str(src), "-vn", "-c:a", "libvorbis", "-ar", str(AUDIO_RATE),
-         "-ac", str(AUDIO_CHANNELS), "-q:a", "4", str(dst)])
+    with media_formats.staged_audio(src, ffmpeg) as ready:
+        try:
+            run([ffmpeg, "-y", "-abort_on", "empty_output", "-ss", f"{start:.3f}",
+                 "-t", str(PREVIEW_SECONDS), "-i", str(ready), "-map", "0:a:0", "-vn",
+                 "-c:a", "libvorbis", "-ar", str(AUDIO_RATE),
+                 "-ac", str(AUDIO_CHANNELS), "-q:a", "4", str(dst)])
+        except BuildError:
+            # Non-seekable / raw / legacy formats may fail input-side -ss; retry with output-side seek.
+            run([ffmpeg, "-y", "-abort_on", "empty_output", "-i", str(ready),
+                 "-map", "0:a:0", "-ss", f"{start:.3f}", "-t", str(PREVIEW_SECONDS), "-vn",
+                 "-c:a", "libvorbis", "-ar", str(AUDIO_RATE),
+                 "-ac", str(AUDIO_CHANNELS), "-q:a", "4", str(dst)])
 
 
 def encode_cover(ffmpeg: str, src: Path, dst: Path, stream: str = "0:v:0", start: int = 0) -> None:
     scale = (f"scale={COVER_SIZE}:{COVER_SIZE}:force_original_aspect_ratio=increase,"
              f"crop={COVER_SIZE}:{COVER_SIZE}")
     seek = ["-ss", str(start)] if start else []
-    run([ffmpeg, "-y", "-abort_on", "empty_output", "-protocol_whitelist", "file",
-         *seek, "-i", str(src), "-map", stream, "-vf", scale, "-frames:v", "1",
-         "-pix_fmt", "rgb24", str(dst)])
+    try:
+        run([ffmpeg, "-y", "-abort_on", "empty_output", "-protocol_whitelist", "file",
+             *seek, "-i", str(src), "-map", stream, "-vf", scale, "-frames:v", "1",
+             "-pix_fmt", "rgb24", str(dst)])
+    except BuildError:
+        if start == 0 and stream == "0:v:0":
+            with tempfile.TemporaryDirectory(prefix="singpack-img-") as tmp:
+                png = Path(tmp) / "cover.png"
+                if media_formats.transcode_fallback_image(src, png, ffmpeg):
+                    run([ffmpeg, "-y", "-abort_on", "empty_output", "-protocol_whitelist", "file",
+                         "-i", str(png), "-map", "0:v:0", "-vf", scale, "-frames:v", "1",
+                         "-pix_fmt", "rgb24", str(dst)])
+                    return
+        raise
 
 
 def placeholder_cover(ffmpeg: str, dst: Path, color: str = VIDEO_COLOR) -> None:
@@ -623,14 +652,19 @@ def placeholder_cover(ffmpeg: str, dst: Path, color: str = VIDEO_COLOR) -> None:
 
 def auto_cover(ffmpeg: str, audio: Path, video: Path | None, dst: Path,
                color: str = VIDEO_COLOR) -> bool:
-    """Prefer embedded artwork, then a video frame. Return False for a solid cover."""
-    # An MP4 audio source may also have a regular video stream before its cover.
-    mp4 = audio.suffix.lower() == ".mp4"
-    art = "0:v:disp:attached_pic:0" if mp4 else "0:v:0"
-    if mp4 and not video:
+    """Prefer embedded artwork in any container, then a video frame. Return False for a solid cover."""
+    if not video and media_formats.can_ffmpeg_decode_stream(ffmpeg, audio, "video"):
         video = audio
-    # Skip opening fades when possible, but accept short clips too.
-    for source, stream, start in ((audio, art, 0), (video, "0:V:0", 5), (video, "0:V:0", 0)):
+    # 1. Embedded album art (attached_pic) in any audio or video container.
+    # 2. A frame from the video (skipping opening fades when possible, accepting short clips too).
+    # 3. Fallback single-picture video stream on the audio file.
+    candidates = [
+        (audio, "0:v:disp:attached_pic:0", 0),
+        (video, "0:V:0", 5),
+        (video, "0:V:0", 0),
+        (audio, "0:v:0", 0),
+    ]
+    for source, stream, start in candidates:
         if source and source.is_file():
             try:
                 encode_cover(ffmpeg, source, dst, stream, start)
@@ -738,8 +772,15 @@ def stitch_bink2(chunk_paths: list[Path], dst: Path) -> int:
 def encode_native(ffmpeg, src, dst, duration, color, bitrate, progress=None,
                   *, safe=False, salvage=False):
     frames = max(1, round(duration * VIDEO_FPS))
-    scale = (f"fps={VIDEO_FPS},scale={VIDEO_W}:{VIDEO_H}:force_original_aspect_ratio=decrease:"
-             f"out_range=full,pad={VIDEO_W}:{VIDEO_H}:(ow-iw)/2:(oh-ih)/2")
+    # Handle interlaced (DVD/broadcast/DV), anamorphic SAR, HDR/10-bit, RGB/paletted
+    # and arbitrary aspect ratios cleanly in one normalized filter graph.
+    scale = (
+        f"bwdif=mode=send_frame:parity=auto:deint=interlaced,"
+        f"fps={VIDEO_FPS},"
+        f"scale=iw*sar:ih:flags=bicubic,"
+        f"scale={VIDEO_W}:{VIDEO_H}:force_original_aspect_ratio=decrease:out_range=full,"
+        f"pad={VIDEO_W}:{VIDEO_H}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
+    )
     # Single linear pass with retail-standard 4 slices (flags_b2=18) avoids
     # seek/Open-GOP corruption, VFR drift and chunk-boundary jumps while still
     # saturating slice threads across CPU cores.
@@ -753,21 +794,6 @@ def encode_native(ffmpeg, src, dst, duration, color, bitrate, progress=None,
     effective_dur = min(duration, src_dur) if src_dur and src_dur > 0 else duration
     target_frames = max(1, min(frames, round(effective_dur * VIDEO_FPS)))
 
-    if src is None:
-        source = ["-f", "lavfi", "-i", f"color=c={color}:s={VIDEO_W}x{VIDEO_H}:r={VIDEO_FPS}"]
-    else:
-        source = []
-        if salvage:
-            source.extend(["-err_detect", "ignore_err"])
-        if Path(src).suffix.lower() == ".bk2":
-            source.extend(["-f", "bink"])
-        source.extend(["-i", str(src)])
-
-    strict = [] if salvage else ["-xerror"]
-    cmd = [ffmpeg, "-y", *strict, "-v", "error", "-progress", "pipe:1", *source,
-           "-map", "0:V:0", "-vf", scale, "-frames:v", str(frames), "-an",
-           "-threads", "0", *enc_flags, str(dst)]
-
     stage_label = "Re-encoding Bink 2 video" if safe else "Encoding Bink 2 video"
 
     def on_prog(done, _t):
@@ -780,9 +806,48 @@ def encode_native(ffmpeg, src, dst, duration, color, bitrate, progress=None,
         progress(min(0.99, done / max(1, target_frames)), stage_label,
                  f"{done} / {target_frames} frames · {fps:.1f} fps · ~{eta:.0f}s left")
 
+    def run_pass(input_path, *, map_stream="0:V:0", use_salvage=salvage):
+        if input_path is None:
+            source = ["-f", "lavfi", "-i", f"color=c={color}:s={VIDEO_W}x{VIDEO_H}:r={VIDEO_FPS}"]
+        else:
+            source = []
+            if use_salvage:
+                source.extend(["-err_detect", "ignore_err"])
+            if Path(input_path).suffix.lower() in (".bk2", ".bik"):
+                source.extend(["-f", "bink"])
+            source.extend(["-i", str(input_path)])
+        strict = [] if use_salvage else ["-xerror"]
+        cmd = [ffmpeg, "-y", *strict, "-v", "error", "-progress", "pipe:1", *source,
+               "-map", map_stream, "-vf", scale, "-frames:v", str(frames), "-an",
+               "-threads", "0", *enc_flags, str(dst)]
+        return _run_ffmpeg_progress(cmd, on_prog)
+
     if progress:
         progress(0.0, stage_label, f"0 / {target_frames} frames")
-    code, saw_end, last_frame, err = _run_ffmpeg_progress(cmd, on_prog)
+
+    code, saw_end, last_frame, err = run_pass(src)
+    if (code != 0 or not saw_end or not 0 < last_frame <= frames) and src is not None:
+        # Some containers/images mark the only picture stream without V:0 or need an
+        # external fallback decoder (AVS2, LCEVC, JXL, OS DirectShow/QuickTime codecs).
+        fallback_ok = False
+        if not media_formats.can_ffmpeg_decode_stream(ffmpeg, Path(src), "video"):
+            y4m = Path(dst).with_suffix(".fallback.y4m")
+            try:
+                if progress:
+                    progress(0.02, "Decoding exotic video format", Path(src).name)
+                if media_formats.transcode_fallback_video_to_y4m(
+                    Path(src), y4m, duration, VIDEO_W, VIDEO_H, VIDEO_FPS, ffmpeg
+                ):
+                    code, saw_end, last_frame, err = run_pass(y4m, map_stream="0:v:0", use_salvage=True)
+                    fallback_ok = code == 0 and saw_end and 0 < last_frame <= frames
+            finally:
+                y4m.unlink(missing_ok=True)
+        if not fallback_ok and (code != 0 or not saw_end or not 0 < last_frame <= frames):
+            # Retry with 0:v:0 in case the only visual stream was flagged attached_pic.
+            code2, saw_end2, last_frame2, err2 = run_pass(src, map_stream="0:v:0")
+            if code2 == 0 and saw_end2 and 0 < last_frame2 <= frames:
+                code, saw_end, last_frame, err = code2, saw_end2, last_frame2, err2
+
     if code != 0 or not saw_end or not 0 < last_frame <= frames:
         raise BuildError("FFmpeg did not finish encoding Bink 2 video."
                          + (f"\n{err[-1000:]}" if err else ""))
@@ -1112,112 +1177,113 @@ def cmd_add(args, progress=None) -> int:
         return 0
 
     ffmpeg = require_ffmpeg()
-    audio_src = (resolve_asset(tags, "MP3", txt, args.audio)
-                 or resolve_asset(tags, "AUDIO", txt, None))
-    if audio_src is None:
+    orig_audio_src = (resolve_asset(tags, "MP3", txt, args.audio)
+                      or resolve_asset(tags, "AUDIO", txt, None))
+    if orig_audio_src is None:
         raise BuildError("no audio file: set #MP3 in the .txt or pass --audio")
     cover_src = resolve_asset(tags, "COVER", txt, args.cover) if args.cover != "" else None
     video_src = resolve_asset(tags, "VIDEO", txt, args.video) if args.video != "" else None
 
-    duration = probe_duration(audio_src)
-    song_end = song_length(song, tags, clock, duration)
-    duet = is_duet(song)
+    with media_formats.staged_audio(orig_audio_src, ffmpeg) as audio_src:
+        duration = probe_duration(audio_src)
+        song_end = song_length(song, tags, clock, duration)
+        duet = is_duet(song)
 
-    print(f"[{song_id}] {tags['ARTIST']} - {title}  ({duration:.1f}s)"
-          + ("  duet" if duet else ""))
+        print(f"[{song_id}] {tags['ARTIST']} - {title}  ({duration:.1f}s)"
+              + ("  duet" if duet else ""))
 
-    # A failed conversion must not publish an orphaned video or overwrite a working song.
-    stage = pack / "_stage"
-    stage.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=stage) as folder:
-        songs = Path(folder) / "Songs"
-        for sub in SUBDIRS:
-            (songs / sub).mkdir(parents=True)
+        # A failed conversion must not publish an orphaned video or overwrite a working song.
+        stage = pack / "_stage"
+        stage.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=stage) as folder:
+            songs = Path(folder) / "Songs"
+            for sub in SUBDIRS:
+                (songs / sub).mkdir(parents=True)
 
-        bink_exe = args.bink_exe
-        if not args.no_video and not bink_exe:
-            bink_exe = (native_bink() if video_src else None) or shutil.which("radvideo64.exe")
-        run_video = not args.no_video and bool(bink_exe)
+            bink_exe = args.bink_exe
+            if not args.no_video and not bink_exe:
+                bink_exe = (native_bink() if video_src else None) or shutil.which("radvideo64.exe")
+            run_video = not args.no_video and bool(bink_exe)
 
-        prog_lock = threading.Lock()
-        parts = {"video": 0.0, "audio": 0.0, "preview": 0.0, "cover": 0.0, "charts": 0.0}
-        weights = ({"video": 0.72, "audio": 0.16, "preview": 0.05, "cover": 0.05, "charts": 0.02}
-                   if run_video else
-                   {"video": 0.0, "audio": 0.65, "preview": 0.18, "cover": 0.12, "charts": 0.05})
-        last_stage = ["Converting song" if not run_video else "Converting audio & video"]
+            prog_lock = threading.Lock()
+            parts = {"video": 0.0, "audio": 0.0, "preview": 0.0, "cover": 0.0, "charts": 0.0}
+            weights = ({"video": 0.72, "audio": 0.16, "preview": 0.05, "cover": 0.05, "charts": 0.02}
+                       if run_video else
+                       {"video": 0.0, "audio": 0.65, "preview": 0.18, "cover": 0.12, "charts": 0.05})
+            last_stage = ["Converting song" if not run_video else "Converting audio & video"]
 
-        def report_part(part: str, val: float, stage_text: str | None = None, detail: str = ""):
-            if not progress:
-                return
-            with prog_lock:
-                parts[part] = max(parts[part], min(1.0, val))
-                if stage_text:
-                    last_stage[0] = stage_text
-                total = min(0.96, sum(parts[k] * weights[k] for k in weights))
-                progress(total, last_stage[0], detail)
+            def report_part(part: str, val: float, stage_text: str | None = None, detail: str = ""):
+                if not progress:
+                    return
+                with prog_lock:
+                    parts[part] = max(parts[part], min(1.0, val))
+                    if stage_text:
+                        last_stage[0] = stage_text
+                    total = min(0.96, sum(parts[k] * weights[k] for k in weights))
+                    progress(total, last_stage[0], detail)
 
-        def do_video():
-            print("  video" + ("" if video_src else f"  (solid {args.video_color})"))
-            write_video(ffmpeg, bink_exe, video_src, songs / "videos" / f"{song_id}.bk2",
-                        duration, args.video_color, args.video_bitrate,
-                        progress=lambda v, st, det="": report_part("video", v, st, det))
+            def do_video():
+                print("  video" + ("" if video_src else f"  (solid {args.video_color})"))
+                write_video(ffmpeg, bink_exe, video_src, songs / "videos" / f"{song_id}.bk2",
+                            duration, args.video_color, args.video_bitrate,
+                            progress=lambda v, st, det="": report_part("video", v, st, det))
 
-        def do_audio():
-            print("  audio")
-            encode_audio(ffmpeg, audio_src, songs / "audio" / f"{song_id}.ogg", duration,
-                         progress=lambda v, det="": report_part("audio", v, None, det if not run_video else ""))
+            def do_audio():
+                print("  audio")
+                encode_audio(ffmpeg, audio_src, songs / "audio" / f"{song_id}.ogg", duration,
+                             progress=lambda v, det="": report_part("audio", v, None, det if not run_video else ""))
 
-        preview_start = (args.preview_start if args.preview_start is not None
-                         else min(clock(song["notes"][0]["start"]),
-                                  max(duration - PREVIEW_SECONDS, 0.0)))
+            preview_start = (args.preview_start if args.preview_start is not None
+                             else min(clock(song["notes"][0]["start"]),
+                                      max(duration - PREVIEW_SECONDS, 0.0)))
 
-        def do_preview():
-            print(f"  preview (from {preview_start:.1f}s)")
-            encode_preview(ffmpeg, audio_src,
-                           songs / "audio_preview" / f"{song_id}_preview.ogg", preview_start)
-            report_part("preview", 1.0)
+            def do_preview():
+                print(f"  preview (from {preview_start:.1f}s)")
+                encode_preview(ffmpeg, audio_src,
+                               songs / "audio_preview" / f"{song_id}_preview.ogg", preview_start)
+                report_part("preview", 1.0)
 
-        def do_cover():
-            print("  cover")
-            cover_dst = songs / "covers" / f"{song_id}.png"
-            if cover_src:
-                encode_cover(ffmpeg, cover_src, cover_dst)
-            else:
-                vsrc = video_src
-                if vsrc and not args.video and not vsrc.resolve().is_relative_to(txt.parent.resolve()):
-                    vsrc = None
-                if not auto_cover(ffmpeg, audio_src, vsrc, cover_dst, args.video_color):
-                    print("    no artwork or usable video, wrote a solid placeholder")
-            report_part("cover", 1.0)
+            def do_cover():
+                print("  cover")
+                cover_dst = songs / "covers" / f"{song_id}.png"
+                if cover_src:
+                    encode_cover(ffmpeg, cover_src, cover_dst)
+                else:
+                    vsrc = video_src
+                    if vsrc and not args.video and not vsrc.resolve().is_relative_to(txt.parent.resolve()):
+                        vsrc = None
+                    if not auto_cover(ffmpeg, orig_audio_src, vsrc, cover_dst, args.video_color):
+                        print("    no artwork or usable video, wrote a solid placeholder")
+                report_part("cover", 1.0)
 
-        def do_charts():
-            print("  vxla" + ("  (no lyrics)" if no_lyrics else
-                              "  (P2 -> the *2 layers of _feat)" if duet
-                              else "  (_feat second-voice layers left empty)"))
-            write_charts(songs, song_id, song, clock, song_end, tags, args, no_lyrics=no_lyrics)
-            print("  beats")
-            beats = build_beats(song_id, parse_number(tags["BPM"]), duration)
-            (songs / "beats" / f"{song_id}.json").write_text(
-                json.dumps(beats, indent=1, ensure_ascii=False), encoding="utf-8")
-            report_part("charts", 1.0)
+            def do_charts():
+                print("  vxla" + ("  (no lyrics)" if no_lyrics else
+                                  "  (P2 -> the *2 layers of _feat)" if duet
+                                  else "  (_feat second-voice layers left empty)"))
+                write_charts(songs, song_id, song, clock, song_end, tags, args, no_lyrics=no_lyrics)
+                print("  beats")
+                beats = build_beats(song_id, parse_number(tags["BPM"]), duration)
+                (songs / "beats" / f"{song_id}.json").write_text(
+                    json.dumps(beats, indent=1, ensure_ascii=False), encoding="utf-8")
+                report_part("charts", 1.0)
 
-        if args.no_video:
-            print("  video: skipped")
-        elif not bink_exe:
-            print("  video: skipped, no --bink-exe given")
+            if args.no_video:
+                print("  video: skipped")
+            elif not bink_exe:
+                print("  video: skipped, no --bink-exe given")
 
-        tasks = [do_audio, do_preview, do_cover, do_charts]
-        if run_video:
-            tasks.insert(0, do_video)
-        with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-            futures = [pool.submit(fn) for fn in tasks]
-            for fut in futures:
-                fut.result()
+            tasks = [do_audio, do_preview, do_cover, do_charts]
+            if run_video:
+                tasks.insert(0, do_video)
+            with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+                futures = [pool.submit(fn) for fn in tasks]
+                for fut in futures:
+                    fut.result()
 
-        for path in songs.glob("*/*"):
-            dest = pack / "Songs" / path.relative_to(songs)
-            dest.parent.mkdir(exist_ok=True)
-            path.replace(dest)
+            for path in songs.glob("*/*"):
+                dest = pack / "Songs" / path.relative_to(songs)
+                dest.parent.mkdir(exist_ok=True)
+                path.replace(dest)
     return finish(pack, song_id, tags, title, args)
 
 

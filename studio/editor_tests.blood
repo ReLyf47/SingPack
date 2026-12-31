@@ -1,0 +1,155 @@
+namespace singpack
+
+priv fn test_state() -> State {
+    let notes: Vec<EditNote> = [
+        EditNote { start: 1000u64, end: 1600u64, pitch: 64i64, text: "Hel", new_word: true, player: 1u64, kind: ":" }
+        EditNote { start: 1700u64, end: 2400u64, pitch: 67i64, text: "lo", new_word: false, player: 1u64, kind: "*" }
+    ]
+    let breaks: Vec<u64> = [3000u64]
+    let wf: Vec<u8> = []
+    for i in 0..400u64 {
+        wf.push(((i * 19u64) % 240u64).to_u8())
+    }
+    State {
+        host: 0u64
+        config: Config { home: "/tmp", ffmpeg: true, bink: true, autochart: true, pkg: true, downloader: true }
+        form: Form { pack: "/tmp/pack", audio: "/tmp/song.wav", title: "Test Song", artist: "Tester", id: "TestSong" }
+        screen: "Chart editor"
+        title: "Tester   /   Test Song"
+        duration: 12000u64
+        ed_mode: "draft"
+        ed_return: "Draft preview"
+        ed_notes: move notes
+        ed_breaks: move breaks
+        ed_waveform: move wf
+        ed_bpm: 120u64
+        ed_snap: 4u64
+        ed_px_per_sec: 150.0
+        ed_top_pitch: 74i64
+        ed_sel: 0i64
+    }
+}
+
+priv fn fake_ev(move kind: ui.InputKind, x: f32, y: f32, w: f32, h: f32, mods: ui.Mods) -> ui.InputEvent {
+    ui.InputEvent {
+        kind: move kind
+        x, y
+        rect: ui.Rect.new(0.0, 0.0, w, h)
+        mods
+        time_ns: 0u64
+    }
+}
+
+test "chart editor drag note moves time and pitch with undo and redo" {
+    provide { std.sys.Host } {
+        let s = test_state()
+        let cmds = ui.Cmds.new<Msg>()
+        // Note 0 is at start=1000ms (x=150), end=1600ms (x=240), pitch=64 -> row 10 -> gy=180 -> y=206..224
+        let nx = 195.0
+        let ny = ED_RULER_H + 10.0 * ED_ROW_H + 9.0
+        ed_handle(mut s, .EdInput(fake_ev(.Down { button: .Left, clicks: 1u32 }, nx, ny, 900.0, 350.0, ui.Mods {})), mut cmds)
+        assert s.ed_sel == 0i64
+        assert s.ed_drag_mode == "move"
+        // Drag right by +75px (+500ms) and up by 2 rows (+2 semitones -> pitch 66)
+        ed_handle(mut s, .EdInput(fake_ev(.Move, nx + 75.0, ny - 2.0 * ED_ROW_H, 900.0, 350.0, ui.Mods {})), mut cmds)
+        ed_handle(mut s, .EdInput(fake_ev(.Up { button: .Left }, nx + 75.0, ny - 2.0 * ED_ROW_H, 900.0, 350.0, ui.Mods {})), mut cmds)
+        assert s.ed_notes[0].start == 1500u64
+        assert s.ed_notes[0].end == 2100u64
+        assert s.ed_notes[0].pitch == 66i64
+        // Undo restores original position and pitch
+        ed_handle(mut s, .EdUndo, mut cmds)
+        assert s.ed_notes[0].start == 1000u64
+        assert s.ed_notes[0].pitch == 64i64
+        // Redo reapplies
+        ed_handle(mut s, .EdRedo, mut cmds)
+        assert s.ed_notes[0].start == 1500u64
+        assert s.ed_notes[0].pitch == 66i64
+    }
+}
+
+test "chart editor resize right edge and draw new note" {
+    provide { std.sys.Host } {
+        let s = test_state()
+        let cmds = ui.Cmds.new<Msg>()
+        // Right edge of note 0 is at x=240
+        let ny = ED_RULER_H + 10.0 * ED_ROW_H + 9.0
+        ed_handle(mut s, .EdInput(fake_ev(.Down { button: .Left, clicks: 1u32 }, 238.0, ny, 900.0, 350.0, ui.Mods {})), mut cmds)
+        assert s.ed_drag_mode == "resize_r"
+        ed_handle(mut s, .EdInput(fake_ev(.Move, 270.0, ny, 900.0, 350.0, ui.Mods {})), mut cmds)
+        ed_handle(mut s, .EdInput(fake_ev(.Up { button: .Left }, 270.0, ny, 900.0, 350.0, ui.Mods {})), mut cmds)
+        assert s.ed_notes[0].end == 1800u64
+
+        // Double-click empty space at x=450 (3000ms), row 6 (pitch 68) drops a new note
+        let ey = ED_RULER_H + 6.0 * ED_ROW_H + 9.0
+        ed_handle(mut s, .EdInput(fake_ev(.Down { button: .Left, clicks: 2u32 }, 450.0, ey, 900.0, 350.0, ui.Mods {})), mut cmds)
+        assert s.ed_drag_mode == "draw"
+        ed_handle(mut s, .EdInput(fake_ev(.Move, 540.0, ey, 900.0, 350.0, ui.Mods {})), mut cmds)
+        ed_handle(mut s, .EdInput(fake_ev(.Up { button: .Left }, 540.0, ey, 900.0, 350.0, ui.Mods {})), mut cmds)
+        assert s.ed_notes.len() == 3u64
+        assert s.ed_notes[2].start == 3000u64
+        assert s.ed_notes[2].end == 3600u64
+        assert s.ed_notes[2].pitch == 68i64
+    }
+}
+
+test "chart editor split, bonus toggle, line break drag, and minimap scrub" {
+    provide { std.sys.Host } {
+        let s = test_state()
+        let cmds = ui.Cmds.new<Msg>()
+        // Split note 0 (1000..1600 -> 1000..1300 + 1300..1600 ~)
+        ed_handle(mut s, .EdSplitNote, mut cmds)
+        assert s.ed_notes.len() == 3u64
+        assert s.ed_notes[0].end == 1300u64
+        assert s.ed_notes[1].start == 1300u64
+        assert s.ed_notes[1].text == "~"
+
+        // Right-click ruler at x=600 (4000ms) adds a line break
+        ed_handle(mut s, .EdInput(fake_ev(.Down { button: .Right, clicks: 1u32 }, 600.0, 10.0, 900.0, 350.0, ui.Mods {})), mut cmds)
+        assert s.ed_breaks.len() == 2u64
+        assert s.ed_breaks[1] == 4000u64
+
+        // Minimap scrub to 50% jumps playhead to 6000ms
+        ed_handle(mut s, .EdMiniInput(fake_ev(.Down { button: .Left, clicks: 1u32 }, 250.0, 12.0, 500.0, 28.0, ui.Mods {})), mut cmds)
+        assert s.elapsed == 6000u64
+        assert s.ed_scroll_ms > 0.0
+    }
+}
+
+test "pack cards, autochart wizard, draft preview, and chart editor render cleanly without canvas overflow" {
+    let s = test_state()
+    s.name = "MyPack"
+    s.songs = [
+        Song { id: "Alpha", title: "Alpha Track", artist: "Artist A", genre: "Pop", difficulty: "Easy", year: 2024, video: true }
+        Song { id: "Beta", title: "Beta Ballad", artist: "Artist B", genre: "Ballad", difficulty: "Hard", coopfriendly: "Coop", video: false }
+        Song { id: "Gamma", title: "Gamma Rock", artist: "Artist C", genre: "Rock", difficulty: "Medium", year: 2025, video: true }
+    ]
+    let w = ui.Scene.open<Msg>(512, 1180.0, 760.0)
+    let sh = ui.FakeShell {}
+
+    // 1) Card-style pack menu
+    s.screen = "Songs"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    for c in w.slab.v.decl.canvases { assert c.dropped == 0u32 }
+
+    // 2) Autochart Step 1: File select
+    s.screen = "Add song"
+    s.form.add_mode = "new"
+    s.wizard_step = 1u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    for c in w.slab.v.decl.canvases { assert c.dropped == 0u32 }
+
+    // 3) Autochart Step 2: Lyrics sync
+    s.wizard_step = 2u64
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    for c in w.slab.v.decl.canvases { assert c.dropped == 0u32 }
+
+    // 4) Autochart Step 3 & 4: Draft preview + Finetune (Y/N)
+    s.screen = "Draft preview"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    for c in w.slab.v.decl.canvases { assert c.dropped == 0u32 }
+
+    // 5) Drag-and-Drop Chart Editor
+    s.screen = "Chart editor"
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    for c in w.slab.v.decl.canvases { assert c.dropped == 0u32 }
+}

@@ -17,6 +17,7 @@ from yt_dlp.extractor.youtube import YoutubeSearchIE
 from yt_dlp.utils import YoutubeDLError, parse_duration
 
 import letssing as core
+import media_formats
 
 
 os.environ["YTDLP_NO_PLUGINS"] = "1"
@@ -26,21 +27,11 @@ LICENSES = {f"{scheme}://creativecommons.org/publicdomain/{kind}/1.0/": label
             for scheme in ("http", "https") for kind, label in (("zero", "CC0"), ("mark", "Public domain"))}
 ITEM = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,99}")
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
-VIDEO = (".mp4", ".webm")
-AUDIO = (".flac", ".m4a", ".mp3", ".ogg", ".wav")
-DIRECT_VIDEO = (".mp4", ".m4v", ".mov", ".mkv", ".webm")
-DIRECT_AUDIO = (".flac", ".m4a", ".mp3", ".ogg", ".wav", ".aac", ".opus", ".wma")
-DIRECT_FORMATS = "mov,matroska,mp3,ogg,flac,wav,aac,asf"
-CONTENT_TYPE_EXT = {
-    "audio/mpeg": ".mp3", "audio/mp3": ".mp3",
-    "audio/flac": ".flac", "audio/x-flac": ".flac",
-    "audio/wav": ".wav", "audio/x-wav": ".wav", "audio/wave": ".wav",
-    "audio/ogg": ".ogg", "application/ogg": ".ogg", "audio/opus": ".opus",
-    "audio/mp4": ".m4a", "audio/x-m4a": ".m4a", "audio/aac": ".aac",
-    "audio/x-ms-wma": ".wma",
-    "video/mp4": ".mp4", "video/quicktime": ".mov",
-    "video/x-matroska": ".mkv", "video/webm": ".webm", "audio/webm": ".webm",
-}
+VIDEO = media_formats.ARCHIVE_VIDEO_PRIORITY
+AUDIO = media_formats.ARCHIVE_AUDIO_PRIORITY
+DIRECT_VIDEO = media_formats.VIDEO_EXTENSIONS
+DIRECT_AUDIO = media_formats.AUDIO_EXTENSIONS
+CONTENT_TYPE_EXT = media_formats.CONTENT_TYPE_EXT
 BLOCKED_HOSTS = ("youtube.com", "youtu.be", "googlevideo.com")
 MAX_BYTES = 512 * 1024 * 1024
 
@@ -180,7 +171,7 @@ def tracks(identifier):
                 groups.setdefault(original, []).append(file)
         elif ext == ".lrc" and int(size) <= 2_000_000:
             lyrics[str(path.with_suffix(""))] = file
-        elif (ext in (".jpg", ".jpeg", ".png", ".webp") and file.get("source") == "original"
+        elif (ext in media_formats.COVER_EXT_SET and file.get("source") == "original"
               and name != "__ia_thumb.jpg" and int(size) <= 10_000_000):
             covers.append(file)
     if not groups:
@@ -200,11 +191,14 @@ def fetch(ydl, identifier, file, target):
         raise ValueError("Incomplete download. Check your connection and try again.")
 
 
-def probe(media, formats):
+def probe(media, formats=None):
     # Only open self-contained formats. An untrusted playlist could reference other files.
-    result = subprocess.run(["ffprobe", "-v", "error", "-protocol_whitelist", "file",
-                             "-format_whitelist", formats,
-                             "-show_entries", "format=format_name,duration:stream=codec_type,codec_name:stream_disposition=attached_pic",
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = media_formats.find_ffprobe(ffmpeg) or "ffprobe"
+    whitelist = formats or media_formats.safe_download_format_whitelist(ffprobe)
+    result = subprocess.run([ffprobe, "-v", "error", "-protocol_whitelist", "file",
+                             "-format_whitelist", whitelist,
+                             "-show_entries", "format=format_name,duration:format_tags:stream=codec_type,codec_name,duration:stream_tags:stream_disposition=attached_pic",
                              "-of", "json", str(media)], stdin=subprocess.DEVNULL, capture_output=True)
     if result.returncode:
         raise ValueError(f"Unsupported or damaged download ({media.name}).")
@@ -217,20 +211,43 @@ def recording(ydl, identifier, file, folder, progress=None):
     fetch(ydl, identifier, file, media)
     if progress:
         progress(0.80, "Inspecting downloaded media", file["name"])
-    info = probe(media, "mov,matroska,mp3,ogg,flac,wav")
+    ffmpeg = core.require_ffmpeg()
+    try:
+        info = probe(media)
+    except ValueError:
+        # Handle non-FFmpeg self-contained audio formats (trackers, MIDI, game audio, etc.).
+        wav = folder / "recording.wav"
+        if media_formats.transcode_fallback_audio(media, wav, ffmpeg, max_seconds=1200):
+            dur = core.probe_duration(wav)
+            if not 0 < dur <= 1200:
+                raise ValueError("Choose a single recording up to 20 minutes long.")
+            return wav, None
+        raise
     streams = info.get("streams", [])
     if not any(s.get("codec_type") == "audio" for s in streams):
         raise ValueError("No supported audio found in this recording.")
-    if not 0 < float(info.get("format", {}).get("duration", 0)) <= 1200:
+    duration = media_formats.extract_duration_from_probe(info, "audio") or 0.0
+    if duration <= 0:
+        duration = core.probe_duration(media)
+    if not 0 < duration <= 1200:
         raise ValueError("Choose a single recording up to 20 minutes long.")
-    if ext not in VIDEO:
+    has_video = any(
+        s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")
+        for s in streams
+    )
+    if not has_video and ext not in VIDEO:
+        if not media_formats.can_ffmpeg_decode_stream(ffmpeg, media, "audio"):
+            wav = folder / "recording.wav"
+            if media_formats.transcode_fallback_audio(media, wav, ffmpeg, max_seconds=1200):
+                return wav, None
         return media, None
     if progress:
         progress(0.85, "Extracting audio track", file["name"])
     audio = folder / "recording.wav"
-    core.run([core.require_ffmpeg(), "-protocol_whitelist", "file", "-i", str(media),
-              "-t", "1200", "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(audio)])
-    if not any(s.get("codec_name") in ("vp9", "h264") for s in streams):
+    with media_formats.staged_audio(media, ffmpeg) as ready:
+        core.run([ffmpeg, "-protocol_whitelist", "file", "-i", str(ready), "-map", "0:a:0",
+                  "-t", "1200", "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(audio)])
+    if not has_video or not media_formats.can_decode_video_any(media, ffmpeg):
         return audio, None
     return audio, media
 
@@ -280,26 +297,7 @@ def _safe_url_label(parsed) -> str:
 
 
 def _ext_from_probe(info: dict, has_video: bool) -> str:
-    fmt_names = {p.strip().lower() for p in str(info.get("format", {}).get("format_name", "")).split(",")}
-    if has_video:
-        if "matroska" in fmt_names or "webm" in fmt_names:
-            return ".webm" if "webm" in fmt_names else ".mkv"
-        return ".mp4"
-    if "flac" in fmt_names:
-        return ".flac"
-    if "mp3" in fmt_names:
-        return ".mp3"
-    if "wav" in fmt_names:
-        return ".wav"
-    if "ogg" in fmt_names:
-        return ".ogg"
-    if "aac" in fmt_names:
-        return ".aac"
-    if "asf" in fmt_names:
-        return ".wma"
-    if "mov" in fmt_names or "mp4" in fmt_names or "m4a" in fmt_names:
-        return ".m4a"
-    return ".bin"
+    return media_formats.ext_from_probe(info, has_video)
 
 
 def _prepare_downloads_root(pack: Path) -> Path:
@@ -411,44 +409,65 @@ def download_url(url, pack, progress=None):
 
         if progress:
             progress(0.80, "Inspecting downloaded media", filename)
-        info = probe(media, DIRECT_FORMATS)
-        streams = info.get("streams", [])
-        if not any(s.get("codec_type") == "audio" for s in streams):
-            raise ValueError("No supported audio stream found at this URL.")
-        duration = float(info.get("format", {}).get("duration") or 0)
-        if not 0 < duration <= 1200:
-            raise ValueError("Choose a single recording up to 20 minutes long.")
-        has_video = any(
-            s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")
-            for s in streams
-        )
-        if media.suffix.lower() not in DIRECT_AUDIO + DIRECT_VIDEO:
-            new_ext = _ext_from_probe(info, has_video)
-            if new_ext != ".bin":
-                renamed = media.with_suffix(new_ext)
-                media.replace(renamed)
-                media = renamed
-
+        ffmpeg = core.require_ffmpeg()
         status = f"Saved in {folder}."
         video = None
-        if has_video:
-            if progress:
-                progress(0.86, "Extracting audio track", filename)
-            audio = folder / "recording.wav"
-            core.run([core.require_ffmpeg(), "-protocol_whitelist", "file", "-i", str(media),
-                      "-t", "1200", "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(audio)])
-            if any(s.get("codec_name") in ("vp9", "h264") for s in streams):
-                video = media
+        fallback_audio = None
+        try:
+            info = probe(media)
+        except ValueError:
+            wav = folder / "recording.wav"
+            if media_formats.transcode_fallback_audio(media, wav, ffmpeg, max_seconds=1200):
+                dur = core.probe_duration(wav)
+                if not 0 < dur <= 1200:
+                    raise ValueError("Choose a single recording up to 20 minutes long.")
+                fallback_audio = wav
+                info = None
             else:
-                status += " Video codec unavailable. Using audio only."
-        elif media.suffix.lower() in DIRECT_AUDIO:
-            audio = media
+                raise
+
+        if fallback_audio is not None:
+            audio = fallback_audio
         else:
-            if progress:
-                progress(0.86, "Extracting audio track", filename)
-            audio = folder / "recording.wav"
-            core.run([core.require_ffmpeg(), "-protocol_whitelist", "file", "-i", str(media),
-                      "-t", "1200", "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(audio)])
+            streams = info.get("streams", [])
+            if not any(s.get("codec_type") == "audio" for s in streams):
+                raise ValueError("No supported audio stream found at this URL.")
+            duration = media_formats.extract_duration_from_probe(info, "audio") or 0.0
+            if duration <= 0:
+                duration = core.probe_duration(media)
+            if not 0 < duration <= 1200:
+                raise ValueError("Choose a single recording up to 20 minutes long.")
+            has_video = any(
+                s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")
+                for s in streams
+            )
+            if media.suffix.lower() not in DIRECT_AUDIO + DIRECT_VIDEO:
+                new_ext = _ext_from_probe(info, has_video)
+                if new_ext != ".bin":
+                    renamed = media.with_suffix(new_ext)
+                    media.replace(renamed)
+                    media = renamed
+
+            if has_video:
+                if progress:
+                    progress(0.86, "Extracting audio track", filename)
+                audio = folder / "recording.wav"
+                with media_formats.staged_audio(media, ffmpeg) as ready:
+                    core.run([ffmpeg, "-protocol_whitelist", "file", "-i", str(ready), "-map", "0:a:0",
+                              "-t", "1200", "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(audio)])
+                if media_formats.can_decode_video_any(media, ffmpeg):
+                    video = media
+                else:
+                    status += " Video codec unavailable. Using audio only."
+            elif media.suffix.lower() in DIRECT_AUDIO and media_formats.can_ffmpeg_decode_stream(ffmpeg, media, "audio"):
+                audio = media
+            else:
+                if progress:
+                    progress(0.86, "Extracting audio track", filename)
+                audio = folder / "recording.wav"
+                with media_formats.staged_audio(media, ffmpeg) as ready:
+                    core.run([ffmpeg, "-protocol_whitelist", "file", "-i", str(ready), "-map", "0:a:0",
+                              "-t", "1200", "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(audio)])
 
         if progress:
             progress(0.93, "Reading track metadata & cover art", filename)
@@ -533,7 +552,7 @@ def download(source, pack, progress=None):
                 try:
                     picture = Path(tmp) / ("image" + Path(image["name"]).suffix.lower())
                     fetch(ydl, identifier, image, picture)
-                    probe(picture, "jpeg_pipe,png_pipe,webp_pipe")
+                    probe(picture)
                     core.encode_cover(core.require_ffmpeg(), picture, cover)
                 except (ValueError, OSError, core.BuildError):
                     status += " Cover download failed."

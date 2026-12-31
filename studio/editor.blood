@@ -1,0 +1,1385 @@
+namespace singpack
+
+const ED_KEY_W: f32 = 54.0
+const ED_RULER_H: f32 = 26.0
+const ED_ROW_H: f32 = 18.0
+const ED_MIN_PITCH: i64 = 36i64
+const ED_MAX_PITCH: i64 = 96i64
+
+fn ed_pitch_name(midi: i64) -> str {
+    let names: [str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    let rem = ((midi % 12i64) + 12i64) % 12i64
+    let oct = (midi / 12i64) - 1i64
+    "${names[rem.to_u64()]}$oct"
+}
+
+fn ed_is_black(midi: i64) -> bool {
+    let rem = ((midi % 12i64) + 12i64) % 12i64
+    rem == 1i64 || rem == 3i64 || rem == 6i64 || rem == 8i64 || rem == 10i64
+}
+
+fn ed_clamp_u64(val: i64, lo: u64, hi: u64) -> u64 {
+    if val <= lo.to_i64() { lo }
+    else if val >= hi.to_i64() { hi }
+    else { val.to_u64() }
+}
+
+fn ed_dur_ms(s: State) -> u64 {
+    if s.duration > 1000u64 { s.duration } else { 180000u64 }
+}
+
+fn ed_snap_step(bpm: u64, snap: u64) -> f32 {
+    let b = if bpm >= 40u64 && bpm <= 240u64 { bpm.to_f32() } else { 120.0 }
+    match snap {
+        1u64 => 15000.0 / b   // 1/16 note (1 UltraStar beat)
+        2u64 => 30000.0 / b   // 1/8 note
+        3u64 => 60000.0 / b   // 1/4 note (1 musical beat)
+        4u64 => 50.0          // 50 ms
+        _ => 10.0             // Free (10 ms precision)
+    }
+}
+
+fn ed_snap_ms(raw_ms: f32, bpm: u64, snap: u64, free: bool, dur: u64) -> u64 {
+    let step = if free || snap == 0u64 { 10.0 } else { ed_snap_step(bpm, snap) }
+    let snapped = std.f32.round(raw_ms / step) * step
+    if snapped <= 0.0 { 0u64 }
+    else if snapped >= dur.to_f32() { dur }
+    else { snapped.to_u64() }
+}
+
+fn ed_default_note_len(bpm: u64, snap: u64) -> u64 {
+    let step = if snap == 0u64 { 250.0 } else if snap == 1u64 { ed_snap_step(bpm, 2u64) } else { ed_snap_step(bpm, snap) }
+    std.num.max(80u64, std.num.min(600u64, std.f32.round(step).to_u64()))
+}
+
+fn ed_center_pitch(mut s: State) {
+    if s.ed_notes.is_empty() {
+        s.ed_top_pitch = 72i64
+        return
+    }
+    let sum = 0i64
+    for n in s.ed_notes { sum += n.pitch }
+    let avg = sum / s.ed_notes.len().to_i64()
+    s.ed_top_pitch = std.num.clamp(avg + 9i64, 52i64, 92i64)
+}
+
+fn ed_follow_playhead(mut s: State) {
+    let vis_ms = 900.0 * 1000.0 / std.num.max(40.0, s.ed_px_per_sec)
+    let el = s.elapsed.to_f32()
+    let left = s.ed_scroll_ms
+    let right = left + vis_ms
+    if el < left + vis_ms * 0.08 || el > right - vis_ms * 0.16 {
+        let target = std.num.max(0.0, el - vis_ms * 0.20)
+        let max_s = std.num.max(0.0, ed_dur_ms(s).to_f32() - vis_ms + 1500.0)
+        s.ed_scroll_ms = std.num.min(target, max_s)
+    }
+}
+
+fn ed_scroll_to_note(mut s: State, idx: u64) {
+    if idx >= s.ed_notes.len() { return }
+    let n = s.ed_notes[idx]
+    let vis_ms = 900.0 * 1000.0 / std.num.max(40.0, s.ed_px_per_sec)
+    let ns = n.start.to_f32()
+    if ns < s.ed_scroll_ms + 80.0 || ns > s.ed_scroll_ms + vis_ms - 180.0 {
+        let max_s = std.num.max(0.0, ed_dur_ms(s).to_f32() - vis_ms + 1500.0)
+        s.ed_scroll_ms = std.num.clamp(ns - vis_ms * 0.28, 0.0, max_s)
+    }
+    if n.pitch > s.ed_top_pitch - 1i64 {
+        s.ed_top_pitch = std.num.clamp(n.pitch + 3i64, 52i64, ED_MAX_PITCH)
+    } else if n.pitch < s.ed_top_pitch - 15i64 {
+        s.ed_top_pitch = std.num.clamp(n.pitch + 13i64, 52i64, ED_MAX_PITCH)
+    }
+}
+
+fn ed_push_undo(mut s: State) {
+    if s.ed_undo.len() >= 40u64 {
+        let _ = s.ed_undo.remove(0u64) ?? EditorSnapshot { notes: [], breaks: [] }
+    }
+    s.ed_undo.push(EditorSnapshot { notes: s.ed_notes.clone(), breaks: s.ed_breaks.clone() })
+    s.ed_redo.clear()
+}
+
+fn ed_sort_notes(mut s: State) {
+    // Insertion sort keeping s.ed_sel synced with the same note object.
+    let n = s.ed_notes.len()
+    for i in 1..n {
+        let j = i
+        while j > 0u64 {
+            let a = s.ed_notes[j - 1u64]
+            let b = s.ed_notes[j]
+            let swap = (a.start > b.start) || (a.start == b.start && a.player > b.player)
+            if !swap { break }
+            let tmp = s.ed_notes[j].clone()
+            s.ed_notes[j] = s.ed_notes[j - 1u64].clone()
+            s.ed_notes[j - 1u64] = move tmp
+            if s.ed_sel == j.to_i64() { s.ed_sel = (j - 1u64).to_i64() }
+            else if s.ed_sel == (j - 1u64).to_i64() { s.ed_sel = j.to_i64() }
+            j -= 1u64
+        }
+    }
+}
+
+fn ed_sort_breaks(mut s: State) {
+    let n = s.ed_breaks.len()
+    for i in 1..n {
+        let j = i
+        while j > 0u64 && s.ed_breaks[j - 1u64] > s.ed_breaks[j] {
+            let tmp = s.ed_breaks[j]
+            s.ed_breaks[j] = s.ed_breaks[j - 1u64]
+            s.ed_breaks[j - 1u64] = tmp
+            if s.ed_sel_break == j.to_i64() { s.ed_sel_break = (j - 1u64).to_i64() }
+            else if s.ed_sel_break == (j - 1u64).to_i64() { s.ed_sel_break = j.to_i64() }
+            j -= 1u64
+        }
+    }
+    // Deduplicate breaks within 20 ms.
+    let i = 1u64
+    while i < s.ed_breaks.len() {
+        if s.ed_breaks[i] <= s.ed_breaks[i - 1u64] + 20u64 {
+            let _ = s.ed_breaks.remove(i) ?? 0u64
+            if s.ed_sel_break >= i.to_i64() { s.ed_sel_break -= 1i64 }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+fn ed_apply_offset_in_place(mut s: State, delta_ms: i64) {
+    if delta_ms == 0i64 { return }
+    let dur = ed_dur_ms(s)
+    let out: Vec<EditNote> = []
+    for n in s.ed_notes {
+        let ns = n.start.to_i64() + delta_ms
+        let ne = n.end.to_i64() + delta_ms
+        if ne <= 20i64 || ns >= dur.to_i64() { continue }
+        let cs = ed_clamp_u64(ns, 0u64, dur - 20u64)
+        let ce = ed_clamp_u64(ne, cs + 20u64, dur)
+        out.push(EditNote { start: cs, end: ce, pitch: n.pitch, text: n.text.clone(),
+                            new_word: n.new_word, player: n.player, kind: n.kind.clone() })
+    }
+    if !out.is_empty() { s.ed_notes = move out }
+    let b_out: Vec<u64> = []
+    for b in s.ed_breaks {
+        let nb = b.to_i64() + delta_ms
+        if nb > 20i64 && nb < dur.to_i64() - 20i64 { b_out.push(nb.to_u64()) }
+    }
+    s.ed_breaks = move b_out
+    if s.ed_sel >= s.ed_notes.len().to_i64() { s.ed_sel = s.ed_notes.len().to_i64() - 1i64 }
+}
+
+fn ed_start_play(mut s: State, start_ms: u64, mut cmds: ui.Cmds<Msg>) needs { std.sys.Stdio } {
+    let dur = ed_dur_ms(s)
+    let clamped = if dur > 100u64 { std.num.min(start_ms, dur - 100u64) } else { 0u64 }
+    s.elapsed = clamped
+    s.play_start = clamped
+    s.form.start_ms = clamped
+    if s.ed_mode == "pack" {
+        send(mut s, "play", mut cmds)
+    } else {
+        send(mut s, "play-draft", mut cmds)
+    }
+}
+
+fn ed_hit_note(s: State, x: f32, gy: f32, grid_w: f32) -> i64 {
+    let best = -1i64
+    let px_s = s.ed_px_per_sec
+    for i in 0..s.ed_notes.len() {
+        let n = s.ed_notes[i]
+        let nx1 = (n.start.to_f32() - s.ed_scroll_ms) * px_s / 1000.0
+        let nx2 = (n.end.to_f32() - s.ed_scroll_ms) * px_s / 1000.0
+        if nx2 < -4.0 || nx1 > grid_w + 4.0 { continue }
+        let ny = (s.ed_top_pitch - n.pitch).to_f32() * ED_ROW_H
+        if gy >= ny - 2.0 && gy <= ny + ED_ROW_H + 2.0 {
+            let hit_x2 = std.num.max(nx2, nx1 + 14.0)
+            if x >= nx1 - 3.0 && x <= hit_x2 + 3.0 {
+                best = i.to_i64()
+            }
+        }
+    }
+    best
+}
+
+fn ed_hit_break(s: State, x: f32) -> i64 {
+    let best = -1i64
+    let best_d = 10.0
+    for i in 0..s.ed_breaks.len() {
+        let bx = (s.ed_breaks[i].to_f32() - s.ed_scroll_ms) * s.ed_px_per_sec / 1000.0
+        let d = (x - bx).abs()
+        if d <= best_d {
+            best_d = d
+            best = i.to_i64()
+        }
+    }
+    best
+}
+
+fn ed_on_roll_input(mut s: State, move e: ui.InputEvent, mut cmds: ui.Cmds<Msg>) needs { std.sys.Stdio } {
+    let grid_w = std.num.max(200.0, e.rect.w)
+    let dur = ed_dur_ms(s)
+    let vis_ms = grid_w * 1000.0 / std.num.max(40.0, s.ed_px_per_sec)
+    let max_scroll = std.num.max(0.0, dur.to_f32() - vis_ms + 2000.0)
+    let raw_ms = std.num.max(0.0, s.ed_scroll_ms + e.x * 1000.0 / s.ed_px_per_sec)
+    let gy = e.y - ED_RULER_H
+    let row_off = std.f32.floor(gy / ED_ROW_H).to_i64()
+    let pitch = std.num.clamp(s.ed_top_pitch - row_off, ED_MIN_PITCH, ED_MAX_PITCH)
+
+    match e.kind {
+        .Wheel { dx, dy, .. } => {
+            if e.mods.cmd {
+                let factor = if dy < 0.0 { 1.18 } else { 0.85 }
+                let old_px = s.ed_px_per_sec
+                let next_px = std.num.clamp(old_px * factor, 40.0, 420.0)
+                let anchor_ms = s.ed_scroll_ms + e.x * 1000.0 / old_px
+                s.ed_px_per_sec = next_px
+                let new_vis = grid_w * 1000.0 / next_px
+                let new_max = std.num.max(0.0, dur.to_f32() - new_vis + 2000.0)
+                s.ed_scroll_ms = std.num.clamp(anchor_ms - e.x * 1000.0 / next_px, 0.0, new_max)
+            } else if e.mods.shift {
+                let step = if dy > 0.0 { -1i64 } else if dy < 0.0 { 1i64 } else { 0i64 }
+                s.ed_top_pitch = std.num.clamp(s.ed_top_pitch + step, 48i64, ED_MAX_PITCH)
+            } else {
+                let delta = if dx.abs() > dy.abs() { dx } else { dy }
+                let shift_ms = delta * 26000.0 / std.num.max(40.0, s.ed_px_per_sec)
+                s.ed_scroll_ms = std.num.clamp(s.ed_scroll_ms + shift_ms, 0.0, max_scroll)
+            }
+        }
+        .Leave => {
+            if s.ed_drag_mode.is_empty() { s.ed_hover_on = false }
+        }
+        .Down { button, clicks } => {
+            s.error = ""
+            if e.y < ED_RULER_H {
+                let bi = ed_hit_break(s, e.x)
+                if button is .Right {
+                    if bi >= 0i64 {
+                        ed_push_undo(mut s)
+                        let _ = s.ed_breaks.remove(bi.to_u64()) ?? 0u64
+                        s.ed_sel_break = -1i64
+                        s.status = "Removed lyric line break."
+                    } else {
+                        ed_push_undo(mut s)
+                        let bms = ed_snap_ms(raw_ms, s.ed_bpm, s.ed_snap, e.mods.shift, dur)
+                        if bms > 20u64 && bms + 20u64 < dur {
+                            s.ed_breaks.push(bms)
+                            ed_sort_breaks(mut s)
+                            s.status = "Added lyric line break at ${format_clock_ms(bms)}."
+                        }
+                    }
+                    return
+                }
+                if button is .Left {
+                    if bi >= 0i64 {
+                        s.ed_sel_break = bi
+                        s.ed_sel = -1i64
+                        s.ed_drag_mode = "break"
+                        s.ed_drag_idx = bi
+                        s.ed_drag_ox = e.x
+                        s.ed_drag_orig_start = s.ed_breaks[bi.to_u64()]
+                        s.ed_drag_moved = false
+                    } else {
+                        let target = ed_clamp_u64(raw_ms.to_i64(), 0u64, dur)
+                        s.elapsed = target
+                        s.play_start = target
+                        s.ed_was_playing = s.playing
+                        s.ed_drag_mode = "scrub"
+                        s.ed_drag_ox = e.x
+                        s.ed_drag_moved = false
+                    }
+                }
+                return
+            }
+
+            // Inside piano roll grid
+            if button is .Middle {
+                s.ed_drag_mode = "pan"
+                s.ed_drag_ox = e.x
+                s.ed_drag_oy = e.y
+                s.ed_drag_orig_scroll = s.ed_scroll_ms
+                s.ed_drag_orig_pitch = s.ed_top_pitch
+                s.ed_drag_moved = false
+                return
+            }
+            let hit = ed_hit_note(s, e.x, gy, grid_w)
+            if button is .Right {
+                if hit >= 0i64 {
+                    let hi = hit.to_u64()
+                    ed_push_undo(mut s)
+                    if e.mods.shift {
+                        let _ = s.ed_notes.remove(hi) ?? EditNote {}
+                        s.ed_sel = -1i64
+                        s.status = "Deleted note."
+                    } else {
+                        let cur = s.ed_notes[hi].kind.clone()
+                        s.ed_notes[hi].kind = if cur == "*" { ":" } else { "*" }
+                        s.ed_sel = hit
+                        s.status = if s.ed_notes[hi].kind == "*" { "Marked note as Bonus (Gold)." } else { "Marked note as Normal." }
+                    }
+                }
+                return
+            }
+            if button is .Left {
+                if hit >= 0i64 && s.ed_tool == "select" {
+                    let hi = hit.to_u64()
+                    s.ed_sel = hit
+                    s.ed_sel_break = -1i64
+                    if clicks >= 2u32 {
+                        s.ed_drag_mode = ""
+                        cmds.focus(ui.key("ed-root").child("ed-inspector").child("lyric-wrap").child("insp-lyric"))
+                        return
+                    }
+                    let n = s.ed_notes[hi]
+                    let nx1 = (n.start.to_f32() - s.ed_scroll_ms) * s.ed_px_per_sec / 1000.0
+                    let nx2 = (n.end.to_f32() - s.ed_scroll_ms) * s.ed_px_per_sec / 1000.0
+                    let nw = std.num.max(14.0, nx2 - nx1)
+                    let edge = std.num.min(9.0, nw * 0.28)
+                    s.ed_drag_idx = hit
+                    s.ed_drag_ox = e.x
+                    s.ed_drag_oy = e.y
+                    s.ed_drag_orig_start = n.start
+                    s.ed_drag_orig_end = n.end
+                    s.ed_drag_orig_pitch = n.pitch
+                    s.ed_drag_moved = false
+                    if e.x <= nx1 + edge {
+                        s.ed_drag_mode = "resize_l"
+                    } else if e.x >= nx2 - edge {
+                        s.ed_drag_mode = "resize_r"
+                    } else {
+                        s.ed_drag_mode = "move"
+                    }
+                } else if s.ed_tool == "draw" || clicks >= 2u32 {
+                    let st = ed_snap_ms(raw_ms, s.ed_bpm, s.ed_snap, e.mods.shift, dur)
+                    let dlen = ed_default_note_len(s.ed_bpm, s.ed_snap)
+                    s.ed_drag_mode = "draw"
+                    s.ed_drag_ox = e.x
+                    s.ed_drag_oy = e.y
+                    s.ed_drag_orig_start = st
+                    s.ed_draw_start = st
+                    s.ed_draw_end = std.num.min(dur, st + dlen)
+                    s.ed_draw_pitch = pitch
+                    s.ed_drag_moved = false
+                } else {
+                    s.ed_sel = -1i64
+                    s.ed_sel_break = -1i64
+                    s.ed_drag_mode = "pan"
+                    s.ed_drag_ox = e.x
+                    s.ed_drag_oy = e.y
+                    s.ed_drag_orig_scroll = s.ed_scroll_ms
+                    s.ed_drag_orig_pitch = s.ed_top_pitch
+                    s.ed_drag_moved = false
+                }
+            }
+        }
+        .Move => {
+            s.ed_hover_ms = ed_clamp_u64(raw_ms.to_i64(), 0u64, dur)
+            s.ed_hover_pitch = pitch
+            s.ed_hover_on = e.y >= ED_RULER_H
+            if s.ed_drag_mode == "move" && s.ed_drag_idx >= 0i64 && s.ed_drag_idx.to_u64() < s.ed_notes.len() {
+                let idx = s.ed_drag_idx.to_u64()
+                let dt = (e.x - s.ed_drag_ox) * 1000.0 / s.ed_px_per_sec
+                let dp = 0i64 - std.f32.round((e.y - s.ed_drag_oy) / ED_ROW_H).to_i64()
+                let span = s.ed_drag_orig_end - s.ed_drag_orig_start
+                let max_st = if dur > span { dur - span } else { 0u64 }
+                let ns = ed_snap_ms(s.ed_drag_orig_start.to_f32() + dt, s.ed_bpm, s.ed_snap, e.mods.shift, max_st)
+                let np = std.num.clamp(s.ed_drag_orig_pitch + dp, ED_MIN_PITCH, ED_MAX_PITCH)
+                if ns != s.ed_notes[idx].start || np != s.ed_notes[idx].pitch {
+                    if !s.ed_drag_moved { ed_push_undo(mut s); s.ed_drag_moved = true }
+                    s.ed_notes[idx].start = ns
+                    s.ed_notes[idx].end = ns + span
+                    s.ed_notes[idx].pitch = np
+                    s.status = "${ed_pitch_name(np)} · ${format_clock_ms(ns)} (${span} ms)"
+                }
+            } else if s.ed_drag_mode == "resize_l" && s.ed_drag_idx >= 0i64 && s.ed_drag_idx.to_u64() < s.ed_notes.len() {
+                let idx = s.ed_drag_idx.to_u64()
+                let max_st = if s.ed_drag_orig_end > 40u64 { s.ed_drag_orig_end - 40u64 } else { 0u64 }
+                let ns = ed_snap_ms(raw_ms, s.ed_bpm, s.ed_snap, e.mods.shift, max_st)
+                if ns != s.ed_notes[idx].start {
+                    if !s.ed_drag_moved { ed_push_undo(mut s); s.ed_drag_moved = true }
+                    s.ed_notes[idx].start = ns
+                    s.status = "Start ${format_clock_ms(ns)} · Length ${s.ed_notes[idx].end - ns} ms"
+                }
+            } else if s.ed_drag_mode == "resize_r" && s.ed_drag_idx >= 0i64 && s.ed_drag_idx.to_u64() < s.ed_notes.len() {
+                let idx = s.ed_drag_idx.to_u64()
+                let min_en = s.ed_drag_orig_start + 40u64
+                let ne = std.num.max(min_en, ed_snap_ms(raw_ms, s.ed_bpm, s.ed_snap, e.mods.shift, dur))
+                if ne != s.ed_notes[idx].end {
+                    if !s.ed_drag_moved { ed_push_undo(mut s); s.ed_drag_moved = true }
+                    s.ed_notes[idx].end = ne
+                    s.status = "End ${format_clock_ms(ne)} · Length ${ne - s.ed_drag_orig_start} ms"
+                }
+            } else if s.ed_drag_mode == "draw" {
+                let cur = ed_snap_ms(raw_ms, s.ed_bpm, s.ed_snap, e.mods.shift, dur)
+                let anchor = s.ed_drag_orig_start
+                if (e.x - s.ed_drag_ox).abs() > 4.0 { s.ed_drag_moved = true }
+                if s.ed_drag_moved {
+                    if cur >= anchor {
+                        s.ed_draw_start = anchor
+                        s.ed_draw_end = std.num.min(dur, std.num.max(anchor + 60u64, cur))
+                    } else {
+                        s.ed_draw_start = cur
+                        s.ed_draw_end = std.num.max(cur + 60u64, anchor)
+                    }
+                }
+                s.ed_draw_pitch = pitch
+            } else if s.ed_drag_mode == "pan" {
+                let dx_ms = (e.x - s.ed_drag_ox) * 1000.0 / s.ed_px_per_sec
+                s.ed_scroll_ms = std.num.clamp(s.ed_drag_orig_scroll - dx_ms, 0.0, max_scroll)
+                let dp = std.f32.round((e.y - s.ed_drag_oy) / ED_ROW_H).to_i64()
+                s.ed_top_pitch = std.num.clamp(s.ed_drag_orig_pitch + dp, 48i64, ED_MAX_PITCH)
+            } else if s.ed_drag_mode == "scrub" {
+                let target = ed_clamp_u64(raw_ms.to_i64(), 0u64, dur)
+                s.elapsed = target
+                s.play_start = target
+            } else if s.ed_drag_mode == "break" && s.ed_drag_idx >= 0i64 && s.ed_drag_idx.to_u64() < s.ed_breaks.len() {
+                let bi = s.ed_drag_idx.to_u64()
+                let bms = std.num.max(20u64, std.num.min(dur - 20u64, ed_snap_ms(raw_ms, s.ed_bpm, s.ed_snap, e.mods.shift, dur)))
+                if bms != s.ed_breaks[bi] {
+                    if !s.ed_drag_moved { ed_push_undo(mut s); s.ed_drag_moved = true }
+                    s.ed_breaks[bi] = bms
+                    s.status = "Line break at ${format_clock_ms(bms)}"
+                }
+            }
+        }
+        .Up { .. } => {
+            let mode = s.ed_drag_mode.clone()
+            let moved = s.ed_drag_moved
+            s.ed_drag_mode = ""
+            s.ed_drag_moved = false
+            if mode == "draw" {
+                ed_push_undo(mut s)
+                let st = s.ed_draw_start
+                let en = std.num.max(st + 60u64, s.ed_draw_end)
+                let new_note = EditNote {
+                    start: st, end: std.num.min(dur, en), pitch: s.ed_draw_pitch
+                    text: "la", new_word: true, player: s.ed_player, kind: ":"
+                }
+                s.ed_notes.push(move new_note)
+                s.ed_sel = (s.ed_notes.len() - 1u64).to_i64()
+                s.ed_sel_break = -1i64
+                ed_sort_notes(mut s)
+                s.status = "Dropped note (${ed_pitch_name(s.ed_draw_pitch)} at ${format_clock_ms(st)}). Type syllable below."
+            } else if (mode == "move" || mode == "resize_l" || mode == "resize_r") && moved {
+                ed_sort_notes(mut s)
+            } else if mode == "break" && moved {
+                ed_sort_breaks(mut s)
+            } else if mode == "scrub" && s.ed_was_playing {
+                ed_start_play(mut s, s.elapsed, mut cmds)
+            }
+        }
+        .Cancel => {
+            s.ed_drag_mode = ""
+            s.ed_drag_moved = false
+        }
+        _ => {}
+    }
+}
+
+fn ed_on_minimap_input(mut s: State, move e: ui.InputEvent, mut cmds: ui.Cmds<Msg>) needs { std.sys.Stdio } {
+    let w = std.num.max(1.0, e.rect.w)
+    let dur = ed_dur_ms(s)
+    let r = ui.clamp01(e.x / w)
+    let target = (r * dur.to_f32()).to_u64()
+    let vis_ms = 900.0 * 1000.0 / std.num.max(40.0, s.ed_px_per_sec)
+    let max_scroll = std.num.max(0.0, dur.to_f32() - vis_ms + 2000.0)
+    match e.kind {
+        .Down { button, .. } => {
+            if !(button is .Left) { return }
+            s.ed_was_playing = s.playing
+            s.ed_drag_mode = "minimap"
+            s.elapsed = target
+            s.play_start = target
+            s.ed_scroll_ms = std.num.clamp(target.to_f32() - vis_ms * 0.28, 0.0, max_scroll)
+        }
+        .Move => {
+            if s.ed_drag_mode == "minimap" {
+                s.elapsed = target
+                s.play_start = target
+                s.ed_scroll_ms = std.num.clamp(target.to_f32() - vis_ms * 0.28, 0.0, max_scroll)
+            }
+        }
+        .Up { .. } => {
+            if s.ed_drag_mode == "minimap" {
+                s.ed_drag_mode = ""
+                if s.ed_was_playing {
+                    ed_start_play(mut s, s.elapsed, mut cmds)
+                }
+            }
+        }
+        .Cancel => { if s.ed_drag_mode == "minimap" { s.ed_drag_mode = "" } }
+        _ => {}
+    }
+}
+
+fn ed_on_scrollbar_input(mut s: State, move e: ui.InputEvent) {
+    let w = std.num.max(1.0, e.rect.w)
+    let dur = ed_dur_ms(s)
+    let vis_ms = w * 1000.0 / std.num.max(40.0, s.ed_px_per_sec)
+    let max_scroll = std.num.max(0.0, dur.to_f32() - vis_ms + 2000.0)
+    let r = ui.clamp01(e.x / w)
+    match e.kind {
+        .Down { button, .. } => {
+            if !(button is .Left) { return }
+            s.ed_drag_mode = "scrollbar"
+            s.ed_scroll_ms = std.num.clamp(r * (dur.to_f32() + 2000.0) - vis_ms * 0.5, 0.0, max_scroll)
+        }
+        .Move => {
+            if s.ed_drag_mode == "scrollbar" {
+                s.ed_scroll_ms = std.num.clamp(r * (dur.to_f32() + 2000.0) - vis_ms * 0.5, 0.0, max_scroll)
+            }
+        }
+        .Up { .. } | .Cancel => { if s.ed_drag_mode == "scrollbar" { s.ed_drag_mode = "" } }
+        _ => {}
+    }
+}
+
+fn ed_handle(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Stdio } {
+    let dur = ed_dur_ms(s)
+    match move msg {
+        .EdInput(ev) => ed_on_roll_input(mut s, move ev, mut cmds)
+        .EdMiniInput(ev) => ed_on_minimap_input(mut s, move ev, mut cmds)
+        .EdScrollInput(ev) => ed_on_scrollbar_input(mut s, move ev)
+        .EdPlayToggle => {
+            if s.playing {
+                send(mut s, "stop", mut cmds)
+            } else {
+                let st = if s.elapsed + 200u64 >= dur { 0u64 } else { s.elapsed }
+                ed_start_play(mut s, st, mut cmds)
+            }
+        }
+        .EdPlayPhrase => {
+            let st = if s.ed_sel >= 0i64 && s.ed_sel.to_u64() < s.ed_notes.len() {
+                let ns = s.ed_notes[s.ed_sel.to_u64()].start
+                if ns > 800u64 { ns - 800u64 } else { 0u64 }
+            } else if s.elapsed > 1500u64 {
+                s.elapsed - 1500u64
+            } else {
+                0u64
+            }
+            ed_start_play(mut s, st, mut cmds)
+        }
+        .EdSeek(ms) => {
+            let target = std.num.min(ms, dur)
+            s.elapsed = target
+            s.play_start = target
+            let vis_ms = 900.0 * 1000.0 / std.num.max(40.0, s.ed_px_per_sec)
+            let max_s = std.num.max(0.0, dur.to_f32() - vis_ms + 2000.0)
+            s.ed_scroll_ms = std.num.clamp(target.to_f32() - vis_ms * 0.2, 0.0, max_s)
+            if s.playing { ed_start_play(mut s, target, mut cmds) }
+        }
+        .EdTool(tool) => s.ed_tool = move tool
+        .EdSnap(snap) => s.ed_snap = snap
+        .EdPlayer(p) => s.ed_player = p
+        .EdZoom(factor) => {
+            let old_px = s.ed_px_per_sec
+            let next_px = std.num.clamp(old_px * factor, 40.0, 420.0)
+            let center_ms = s.ed_scroll_ms + 450.0 * 1000.0 / old_px
+            s.ed_px_per_sec = next_px
+            let new_vis = 900.0 * 1000.0 / next_px
+            let max_s = std.num.max(0.0, dur.to_f32() - new_vis + 2000.0)
+            s.ed_scroll_ms = std.num.clamp(center_ms - new_vis * 0.5, 0.0, max_s)
+        }
+        .EdPitchScroll(delta) => {
+            s.ed_top_pitch = std.num.clamp(s.ed_top_pitch + delta, 48i64, ED_MAX_PITCH)
+        }
+        .EdToggleFollow => s.ed_follow = !s.ed_follow
+        .EdToggleRaw => {
+            if s.ed_show_raw {
+                send(mut s, "text-to-editor", mut cmds)
+            } else {
+                send(mut s, "editor-to-text", mut cmds)
+            }
+        }
+        .EdBpmDelta(delta) => {
+            let next = s.ed_bpm.to_i64() + delta
+            s.ed_bpm = std.num.clamp(next, 40i64, 240i64).to_u64()
+        }
+        .EdUndo => {
+            if !s.ed_undo.is_empty() {
+                s.ed_redo.push(EditorSnapshot { notes: s.ed_notes.clone(), breaks: s.ed_breaks.clone() })
+                let snap = s.ed_undo.pop() ?? EditorSnapshot { notes: [], breaks: [] }
+                s.ed_notes = move snap.notes
+                s.ed_breaks = move snap.breaks
+                if s.ed_sel >= s.ed_notes.len().to_i64() { s.ed_sel = s.ed_notes.len().to_i64() - 1i64 }
+                s.ed_sel_break = -1i64
+                s.status = "Undone."
+            }
+        }
+        .EdRedo => {
+            if !s.ed_redo.is_empty() {
+                s.ed_undo.push(EditorSnapshot { notes: s.ed_notes.clone(), breaks: s.ed_breaks.clone() })
+                let snap = s.ed_redo.pop() ?? EditorSnapshot { notes: [], breaks: [] }
+                s.ed_notes = move snap.notes
+                s.ed_breaks = move snap.breaks
+                if s.ed_sel >= s.ed_notes.len().to_i64() { s.ed_sel = s.ed_notes.len().to_i64() - 1i64 }
+                s.ed_sel_break = -1i64
+                s.status = "Redone."
+            }
+        }
+        .EdSelText(val) => {
+            if s.ed_sel >= 0i64 && s.ed_sel.to_u64() < s.ed_notes.len() {
+                let idx = s.ed_sel.to_u64()
+                s.ed_notes[idx].text = move val
+            }
+        }
+        .EdSelNext => {
+            if !s.ed_notes.is_empty() {
+                let next = if s.ed_sel < 0i64 { 0u64 } else { std.num.min(s.ed_notes.len() - 1u64, (s.ed_sel + 1i64).to_u64()) }
+                s.ed_sel = next.to_i64()
+                s.ed_sel_break = -1i64
+                ed_scroll_to_note(mut s, next)
+            }
+        }
+        .EdSelPrev => {
+            if !s.ed_notes.is_empty() {
+                let prev = if s.ed_sel <= 0i64 { 0u64 } else { (s.ed_sel - 1i64).to_u64() }
+                s.ed_sel = prev.to_i64()
+                s.ed_sel_break = -1i64
+                ed_scroll_to_note(mut s, prev)
+            }
+        }
+        .EdSelNewWord => {
+            if s.ed_sel >= 0i64 && s.ed_sel.to_u64() < s.ed_notes.len() {
+                ed_push_undo(mut s)
+                let idx = s.ed_sel.to_u64()
+                s.ed_notes[idx].new_word = !s.ed_notes[idx].new_word
+            }
+        }
+        .EdSelHold => {
+            if s.ed_sel >= 0i64 && s.ed_sel.to_u64() < s.ed_notes.len() {
+                ed_push_undo(mut s)
+                let idx = s.ed_sel.to_u64()
+                s.ed_notes[idx].text = "~"
+                s.ed_notes[idx].new_word = false
+            }
+        }
+        .EdSelKind(k) => {
+            if s.ed_sel >= 0i64 && s.ed_sel.to_u64() < s.ed_notes.len() {
+                ed_push_undo(mut s)
+                s.ed_notes[s.ed_sel.to_u64()].kind = move k
+            }
+        }
+        .EdSelPlayer(p) => {
+            if s.ed_sel >= 0i64 && s.ed_sel.to_u64() < s.ed_notes.len() {
+                ed_push_undo(mut s)
+                s.ed_notes[s.ed_sel.to_u64()].player = p
+            }
+        }
+        .EdSelPitch(delta) => {
+            if s.ed_sel >= 0i64 && s.ed_sel.to_u64() < s.ed_notes.len() {
+                ed_push_undo(mut s)
+                let idx = s.ed_sel.to_u64()
+                let np = std.num.clamp(s.ed_notes[idx].pitch + delta, ED_MIN_PITCH, ED_MAX_PITCH)
+                s.ed_notes[idx].pitch = np
+                s.status = "Pitch ${ed_pitch_name(np)}"
+            }
+        }
+        .EdSelNudge(delta) => {
+            if s.ed_sel >= 0i64 && s.ed_sel.to_u64() < s.ed_notes.len() {
+                ed_push_undo(mut s)
+                let idx = s.ed_sel.to_u64()
+                let span = s.ed_notes[idx].end - s.ed_notes[idx].start
+                let max_st = if dur > span { dur - span } else { 0u64 }
+                let ns = ed_clamp_u64(s.ed_notes[idx].start.to_i64() + delta, 0u64, max_st)
+                s.ed_notes[idx].start = ns
+                s.ed_notes[idx].end = ns + span
+                ed_sort_notes(mut s)
+            } else if s.ed_sel_break >= 0i64 && s.ed_sel_break.to_u64() < s.ed_breaks.len() {
+                ed_push_undo(mut s)
+                let bi = s.ed_sel_break.to_u64()
+                let nb = ed_clamp_u64(s.ed_breaks[bi].to_i64() + delta, 20u64, dur - 20u64)
+                s.ed_breaks[bi] = nb
+                ed_sort_breaks(mut s)
+            }
+        }
+        .EdAddNote => {
+            ed_push_undo(mut s)
+            let dlen = ed_default_note_len(s.ed_bpm, s.ed_snap)
+            let (st, pt) = if s.ed_sel >= 0i64 && s.ed_sel.to_u64() < s.ed_notes.len() {
+                let prev = s.ed_notes[s.ed_sel.to_u64()]
+                (std.num.min(dur - 60u64, prev.end + 40u64), prev.pitch)
+            } else {
+                (std.num.min(dur - 60u64, s.elapsed), std.num.clamp(s.ed_top_pitch - 8i64, ED_MIN_PITCH, ED_MAX_PITCH))
+            }
+            s.ed_notes.push(EditNote {
+                start: st, end: std.num.min(dur, st + dlen), pitch: pt
+                text: "la", new_word: true, player: s.ed_player, kind: ":"
+            })
+            s.ed_sel = (s.ed_notes.len() - 1u64).to_i64()
+            s.ed_sel_break = -1i64
+            ed_sort_notes(mut s)
+            ed_scroll_to_note(mut s, s.ed_sel.to_u64())
+            s.status = "Added note at ${format_clock_ms(st)}."
+        }
+        .EdDupNote => {
+            if s.ed_sel >= 0i64 && s.ed_sel.to_u64() < s.ed_notes.len() {
+                ed_push_undo(mut s)
+                let src = s.ed_notes[s.ed_sel.to_u64()].clone()
+                let span = std.num.max(60u64, src.end - src.start)
+                let ns = std.num.min(dur - 60u64, src.end + 30u64)
+                s.ed_notes.push(EditNote {
+                    start: ns, end: std.num.min(dur, ns + span), pitch: src.pitch
+                    text: src.text, new_word: true, player: src.player, kind: src.kind
+                })
+                s.ed_sel = (s.ed_notes.len() - 1u64).to_i64()
+                ed_sort_notes(mut s)
+                ed_scroll_to_note(mut s, s.ed_sel.to_u64())
+                s.status = "Duplicated note."
+            }
+        }
+        .EdSplitNote => {
+            if s.ed_sel >= 0i64 && s.ed_sel.to_u64() < s.ed_notes.len() {
+                let idx = s.ed_sel.to_u64()
+                let src = s.ed_notes[idx].clone()
+                if src.end > src.start + 80u64 {
+                    ed_push_undo(mut s)
+                    let mid = if s.elapsed > src.start + 40u64 && s.elapsed + 40u64 < src.end {
+                        s.elapsed
+                    } else {
+                        (src.start + src.end) / 2u64
+                    }
+                    s.ed_notes[idx].end = mid
+                    s.ed_notes.push(EditNote {
+                        start: mid, end: src.end, pitch: src.pitch
+                        text: "~", new_word: false, player: src.player, kind: src.kind
+                    })
+                    ed_sort_notes(mut s)
+                    s.status = "Split note at ${format_clock_ms(mid)}."
+                }
+            }
+        }
+        .EdDeleteSel => {
+            if s.ed_sel >= 0i64 && s.ed_sel.to_u64() < s.ed_notes.len() {
+                ed_push_undo(mut s)
+                let idx = s.ed_sel.to_u64()
+                let _ = s.ed_notes.remove(idx) ?? EditNote {}
+                if s.ed_notes.is_empty() { s.ed_sel = -1i64 }
+                else if idx >= s.ed_notes.len() { s.ed_sel = (s.ed_notes.len() - 1u64).to_i64() }
+                s.status = "Deleted note."
+            } else if s.ed_sel_break >= 0i64 && s.ed_sel_break.to_u64() < s.ed_breaks.len() {
+                ed_push_undo(mut s)
+                let _ = s.ed_breaks.remove(s.ed_sel_break.to_u64()) ?? 0u64
+                s.ed_sel_break = -1i64
+                s.status = "Deleted line break."
+            }
+        }
+        .EdToggleBreak => {
+            let t = if s.elapsed > 40u64 && s.elapsed + 40u64 < dur { s.elapsed }
+                    else if s.ed_sel >= 0i64 && s.ed_sel.to_u64() < s.ed_notes.len() { s.ed_notes[s.ed_sel.to_u64()].start }
+                    else { return }
+            ed_push_undo(mut s)
+            let found = -1i64
+            for i in 0..s.ed_breaks.len() {
+                let diff = if s.ed_breaks[i] >= t { s.ed_breaks[i] - t } else { t - s.ed_breaks[i] }
+                if diff <= 120u64 { found = i.to_i64(); break }
+            }
+            if found >= 0i64 {
+                let _ = s.ed_breaks.remove(found.to_u64()) ?? 0u64
+                s.ed_sel_break = -1i64
+                s.status = "Removed line break."
+            } else {
+                s.ed_breaks.push(t)
+                ed_sort_breaks(mut s)
+                s.status = "Added line break at ${format_clock_ms(t)}."
+            }
+        }
+        .EdShiftAll(delta) => {
+            if !s.ed_notes.is_empty() {
+                ed_push_undo(mut s)
+                ed_apply_offset_in_place(mut s, delta)
+                s.status = "Shifted entire chart by ${format_offset(delta)}."
+            }
+        }
+        .EdSave => {
+            if s.playing { send(mut s, "stop", mut cmds) }
+            if s.ed_show_raw {
+                // Save directly from raw lines if user is in Raw .txt view.
+                if s.ed_mode == "pack" { send(mut s, "save-song-chart", mut cmds) }
+                else { send(mut s, "commit-draft", mut cmds) }
+            } else if s.ed_mode == "pack" {
+                send(mut s, "save-editor-chart", mut cmds)
+            } else {
+                send(mut s, "commit-editor-chart", mut cmds)
+            }
+        }
+        .EdBack => {
+            if s.playing { send(mut s, "stop", mut cmds) }
+            s.ed_show_raw = false
+            s.ed_drag_mode = ""
+            s.error = ""
+            s.status = ""
+            s.screen = s.ed_return.clone()
+        }
+        _ => {}
+    }
+}
+
+fn ed_mini_btn(mut v: ui.View<Msg>, key: str, value: str, move msg: Msg, active: bool) {
+    let st = v.style(ui.Style {
+        radius: 6.0, pad: ui.Insets.xy(8.0, 4.0), font: ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(rgb(if active { 0x16142a } else { 0xe8e8f5 }))
+        bg: .Some(rgb(if active { 0xb7a1ff } else { 0x262a3c }))
+        hover_bg: .Some(rgb(if active { 0xcab9ff } else { 0x353a52 }))
+        pressed_bg: .Some(rgb(if active { 0xa28af2 } else { 0x454b66 }))
+    })
+    v.button_box(key, value, .Hug, .Fixed(28.0), st, move msg)
+}
+
+fn ed_minimap(s: State, mut v: ui.View<Msg>, w: f32, grid_w: f32) {
+    let h = 28.0
+    let dur = ed_dur_ms(s).to_f32()
+    let vis_ms = grid_w * 1000.0 / std.num.max(40.0, s.ed_px_per_sec)
+    let box_st = v.style(ui.Style {
+        radius: 7.0, bg: .Some(rgb(0x111420))
+        border_w: 1.0, border: .Some(rgb(0x2d3249))
+        clip_children: true
+    })
+    v.stack("ed-minimap", ui.Box { w: .Fixed(w), h: .Fixed(h), style: box_st }) { mut v =>
+        v.canvas("mini-cv", ui.Size { w, h }) { mut c, _t =>
+            // Draw miniature note map (up to 160 strokes).
+            let stride = std.num.max(1u64, s.ed_notes.len() / 160u64)
+            let idx = 0u64
+            let drawn = 0u64
+            while idx < s.ed_notes.len() && drawn < 160u64 {
+                let n = s.ed_notes[idx]
+                let x1 = ui.clamp01(n.start.to_f32() / dur) * w
+                let x2 = std.num.max(x1 + 1.5, ui.clamp01(n.end.to_f32() / dur) * w)
+                let y = std.num.clamp(h - 4.0 - ((n.pitch - 44i64).to_f32() / 36.0) * (h - 8.0), 4.0, h - 4.0)
+                let ink = if n.kind == "*" { 0xffcf60u32 } else if n.player == 2u64 { 0xd4adffu32 } else { 0x71ddbfu32 }
+                c.line(ui.canvas.Pt.new(x1, y), ui.canvas.Pt.new(x2, y),
+                    ui.canvas.StrokeStyle { width: 2.5, ink: ui.Color.from_rgb(ink, 0.78) })
+                idx += stride
+                drawn += 1u64
+            }
+            // Visible viewport bracket
+            let vx1 = ui.clamp01(s.ed_scroll_ms / dur) * w
+            let vx2 = std.num.min(w, std.num.max(vx1 + 12.0, ui.clamp01((s.ed_scroll_ms + vis_ms) / dur) * w))
+            let b_st = ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.from_rgb(0xb7a1ff, 0.9) }
+            c.line(ui.canvas.Pt.new(vx1, 1.0), ui.canvas.Pt.new(vx2, 1.0), b_st)
+            c.line(ui.canvas.Pt.new(vx1, h - 1.0), ui.canvas.Pt.new(vx2, h - 1.0), b_st)
+            c.line(ui.canvas.Pt.new(vx1, 1.0), ui.canvas.Pt.new(vx1, h - 1.0), b_st)
+            c.line(ui.canvas.Pt.new(vx2, 1.0), ui.canvas.Pt.new(vx2, h - 1.0), b_st)
+            // Playhead needle
+            let px = ui.clamp01(s.elapsed.to_f32() / dur) * w
+            c.line(ui.canvas.Pt.new(px, 0.0), ui.canvas.Pt.new(px, h),
+                ui.canvas.StrokeStyle { width: 2.0, ink: rgb(0xffffff) })
+        }
+    }
+    v.on_input_masked(ui.InputMask.pointer()) { move e => .Send(.EdMiniInput(move e)) }
+}
+
+fn ed_scrollbar(s: State, mut v: ui.View<Msg>, w: f32) {
+    let h = 14.0
+    let dur = ed_dur_ms(s).to_f32() + 2000.0
+    let vis_ms = w * 1000.0 / std.num.max(40.0, s.ed_px_per_sec)
+    let thumb_frac = ui.clamp01(vis_ms / dur)
+    let thumb_w = std.num.max(36.0, w * thumb_frac)
+    let max_s = std.num.max(1.0, dur - vis_ms)
+    let pos_frac = ui.clamp01(s.ed_scroll_ms / max_s)
+    let thumb_x = pos_frac * std.num.max(0.0, w - thumb_w)
+
+    let track_st = v.style(ui.Style {
+        radius: 6.0, bg: .Some(rgb(0x131624))
+        border_w: 1.0, border: .Some(rgb(0x272b40))
+        clip_children: true
+    })
+    v.stack("ed-hscroll", ui.Box { w: .Fixed(w), h: .Fixed(h), style: track_st }) { mut v =>
+        let pad_st = v.style(ui.Style { pad: ui.Insets { left: thumb_x, top: 2.0, right: 0.0, bottom: 2.0 } })
+        v.row("thumb-pos", ui.Box { w: .Fill, h: .Fill, style: pad_st }) { mut v =>
+            let thumb_st = v.style(ui.Style {
+                corners: .Capsule
+                bg: .Some(rgb(if s.ed_drag_mode == "scrollbar" { 0xb7a1ff } else { 0x4b5170 }))
+            })
+            v.rect("thumb", ui.Box { w: .Fixed(thumb_w), h: .Fixed(h - 4.0), style: thumb_st })
+        }
+    }
+    v.on_input_masked(ui.InputMask.pointer()) { move e => .Send(.EdScrollInput(move e)) }
+}
+
+fn ed_piano_roll(s: State, mut v: ui.View<Msg>, total_w: f32, rows: i64) {
+    let grid_w = std.num.max(320.0, total_w - ED_KEY_W)
+    let grid_h = rows.to_f32() * ED_ROW_H
+    let roll_h = ED_RULER_H + grid_h
+    let px_s = s.ed_px_per_sec
+    let vis_ms = grid_w * 1000.0 / std.num.max(40.0, px_s)
+    let view_end_ms = s.ed_scroll_ms + vis_ms
+    let bot_pitch = s.ed_top_pitch - rows + 1i64
+    let dur = ed_dur_ms(s)
+
+    let outer_st = v.style(ui.Style {
+        radius: 10.0, bg: .Some(rgb(0x131624))
+        border_w: 1.0, border: .Some(rgb(0x2c3148))
+        clip_children: true
+    })
+
+    v.row("ed-roll-wrap", ui.Box { w: .Fixed(total_w), h: .Fixed(roll_h), gap: 0.0, style: outer_st }) { mut v =>
+        // Left Piano Keys Axis
+        let keys_bg = v.style(ui.Style { bg: .Some(rgb(0x181b2a)), border_w: 0.0 })
+        v.col("piano-keys", ui.Box { w: .Fixed(ED_KEY_W), h: .Fixed(roll_h), gap: 0.0, style: keys_bg }) { mut v =>
+            // Top corner above keys: quick pitch up / down buttons
+            let corner_st = v.style(ui.Style { bg: .Some(rgb(0x1d2134)) })
+            v.row("key-head", ui.Box { w: .Fixed(ED_KEY_W), h: .Fixed(ED_RULER_H), align: .Center, justify: .SpaceEvenly, style: corner_st }) { mut v =>
+                let arr_st = v.style(ui.Style {
+                    radius: 4.0, pad: ui.Insets.xy(5.0, 2.0)
+                    font: ui.Font.aligned(11.0, ui.FACE_SEMIBOLD, .Center)
+                    color: .Some(rgb(0xc8cde0)), bg: .Some(rgb(0x282d44)), hover_bg: .Some(rgb(0x3a4060))
+                })
+                v.button_box("p-up", "▲", .Fixed(22.0), .Fixed(20.0), arr_st, .EdPitchScroll(2i64))
+                v.button_box("p-dn", "▼", .Fixed(22.0), .Fixed(20.0), arr_st, .EdPitchScroll(-2i64))
+            }
+            let white_st = v.style(ui.Style {
+                bg: .Some(rgb(0x222638)), pad: ui.Insets.xy(6.0, 2.0)
+                color: .Some(rgb(0xcfd4e8)), font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
+            })
+            let black_st = v.style(ui.Style {
+                bg: .Some(rgb(0x151826)), pad: ui.Insets.xy(6.0, 2.0)
+                color: .Some(rgb(0x7c839e)), font: ui.Font.sized(10.0, 0u8)
+            })
+            let c_st = v.style(ui.Style {
+                bg: .Some(rgb(0x2b2848)), pad: ui.Insets.xy(6.0, 2.0)
+                color: .Some(rgb(0xdccfff)), font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
+            })
+            for r in 0..rows.to_u64() {
+                let p = s.ed_top_pitch - r.to_i64()
+                let rem = ((p % 12i64) + 12i64) % 12i64
+                let st = if rem == 0i64 { c_st } else if ed_is_black(p) { black_st } else { white_st }
+                v.text_box("k$r", ed_pitch_name(p), .Fixed(ED_KEY_W), .Fixed(ED_ROW_H), st)
+            }
+        }
+
+        // Right Interactive Grid (Ruler + Pitch Grid + Waveform + Notes + Playhead)
+        let grid_bg = v.style(ui.Style { bg: .Some(rgb(0x101320)), clip_children: true })
+        v.stack("ed-grid-area", ui.Box { w: .Fixed(grid_w), h: .Fixed(roll_h), style: grid_bg }) { mut v =>
+            // Layer 1: Background pitch rows & beat grid lines (Canvas 1)
+            v.canvas("grid-lines", ui.Size { w: grid_w, h: roll_h }) { mut c, _t =>
+                // Ruler background band
+                c.line(ui.canvas.Pt.new(0.0, ED_RULER_H * 0.5), ui.canvas.Pt.new(grid_w, ED_RULER_H * 0.5),
+                    ui.canvas.StrokeStyle { width: ED_RULER_H, ink: rgb(0x1b1f31) })
+                // Alternating black-key row tints + horizontal dividers
+                for r in 0..rows.to_u64() {
+                    let p = s.ed_top_pitch - r.to_i64()
+                    let y = ED_RULER_H + r.to_f32() * ED_ROW_H
+                    if ed_is_black(p) {
+                        c.line(ui.canvas.Pt.new(0.0, y + ED_ROW_H * 0.5), ui.canvas.Pt.new(grid_w, y + ED_ROW_H * 0.5),
+                            ui.canvas.StrokeStyle { width: ED_ROW_H, ink: ui.Color.from_rgb(0x090b14, 0.58) })
+                    }
+                    let is_c = ((p % 12i64) + 12i64) % 12i64 == 0i64
+                    c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(grid_w, y),
+                        ui.canvas.StrokeStyle {
+                            width: if is_c { 1.2 } else { 0.8 }
+                            ink: ui.Color.from_rgb(if is_c { 0x6f5ec9 } else { 0xffffff }, if is_c { 0.35 } else { 0.08 })
+                        })
+                }
+                // Vertical beat grid lines (capped at <= 60 strokes)
+                let beat_ms = 60000.0 / (if s.ed_bpm >= 40u64 { s.ed_bpm.to_f32() } else { 120.0 })
+                let step_ms = beat_ms
+                while (vis_ms / step_ms) > 55.0 { step_ms *= 2.0 }
+                let first_k = std.f32.floor(s.ed_scroll_ms / step_ms).to_i64()
+                let lines_drawn = 0u64
+                let k = first_k
+                while lines_drawn < 60u64 {
+                    let t_ms = k.to_f32() * step_ms
+                    if t_ms > view_end_ms { break }
+                    let gx = (t_ms - s.ed_scroll_ms) * px_s / 1000.0
+                    if gx >= 0.0 && gx <= grid_w {
+                        let major = (k % 4i64) == 0i64
+                        c.line(ui.canvas.Pt.new(gx, ED_RULER_H), ui.canvas.Pt.new(gx, roll_h),
+                            ui.canvas.StrokeStyle {
+                                width: if major { 1.1 } else { 0.7 }
+                                ink: ui.Color.from_rgb(0xffffff, if major { 0.16 } else { 0.06 })
+                            })
+                        c.line(ui.canvas.Pt.new(gx, ED_RULER_H - (if major { 8.0 } else { 4.0 })), ui.canvas.Pt.new(gx, ED_RULER_H),
+                            ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(0xb7a1ff, if major { 0.65 } else { 0.3 }) })
+                        lines_drawn += 1u64
+                    }
+                    k += 1i64
+                }
+                // Ruler separator
+                c.line(ui.canvas.Pt.new(0.0, ED_RULER_H), ui.canvas.Pt.new(grid_w, ED_RULER_H),
+                    ui.canvas.StrokeStyle { width: 1.0, ink: rgb(0x343a54) })
+            }
+
+            // Layer 2: Audio Waveform Energy Overlay (Canvas 2, <= 160 strokes)
+            if !s.ed_waveform.is_empty() {
+                v.canvas("waveform", ui.Size { w: grid_w, h: roll_h }) { mut c, _t =>
+                    let wf_len = s.ed_waveform.len()
+                    let b0 = std.num.min(wf_len, (s.ed_scroll_ms / 20.0).to_u64())
+                    let b1 = std.num.min(wf_len, (view_end_ms / 20.0).to_u64() + 1u64)
+                    if b1 > b0 {
+                        let span_bins = b1 - b0
+                        let stride = std.num.max(1u64, span_bins / 150u64)
+                        let mid_y = ED_RULER_H + grid_h * 0.5
+                        let max_amp = grid_h * 0.42
+                        let bi = b0
+                        let drawn = 0u64
+                        while bi < b1 && drawn < 155u64 {
+                            let pk = s.ed_waveform[bi].to_f32() / 255.0
+                            if pk > 0.03 {
+                                let t_ms = bi.to_f32() * 20.0
+                                let wx = (t_ms - s.ed_scroll_ms) * px_s / 1000.0
+                                if wx >= 0.0 && wx <= grid_w {
+                                    let half = pk * max_amp
+                                    c.line(ui.canvas.Pt.new(wx, mid_y - half), ui.canvas.Pt.new(wx, mid_y + half),
+                                        ui.canvas.StrokeStyle { width: std.num.max(1.5, grid_w / 170.0), ink: ui.Color.from_rgb(0x6d58bd, 0.13) })
+                                    drawn += 1u64
+                                }
+                            }
+                            bi += stride
+                        }
+                    }
+                }
+            }
+
+            // Layer 3: Ruler Time Labels (every 1s / 2s / 5s)
+            let sec_step = if px_s >= 180.0 { 1u64 } else if px_s >= 85.0 { 2u64 } else { 5u64 }
+            let s0 = (s.ed_scroll_ms / 1000.0).to_u64()
+            let first_sec = (s0 / sec_step) * sec_step
+            let r_txt_st = v.style(ui.Style { color: .Some(rgb(0x9ea5c2)), font: ui.Font.sized(10.5, 0u8) })
+            let sec_cur = first_sec
+            let ticks_done = 0u64
+            while ticks_done < 24u64 {
+                let t_ms = sec_cur * 1000u64
+                if t_ms.to_f32() > view_end_ms { break }
+                let tx = (t_ms.to_f32() - s.ed_scroll_ms) * px_s / 1000.0
+                if tx >= 2.0 && tx <= grid_w - 34.0 {
+                    let mins = sec_cur / 60u64
+                    let rem_s = sec_cur % 60u64
+                    let pad_s = if rem_s < 10u64 { "0$rem_s" } else { "$rem_s" }
+                    let pos_st = v.style(ui.Style { pad: ui.Insets { left: tx + 3.0, top: 4.0, right: 0.0, bottom: 0.0 } })
+                    v.row("rt$ticks_done", ui.Box { w: .Fill, h: .Fixed(ED_RULER_H), style: pos_st }) { mut v =>
+                        v.text("lbl", "$mins:$pad_s", r_txt_st)
+                    }
+                }
+                sec_cur += sec_step
+                ticks_done += 1u64
+            }
+
+            // Layer 4: Line Break Markers (vertical lines + draggable ruler chips)
+            let brk_drawn = 0u64
+            for bi in 0..s.ed_breaks.len() {
+                if brk_drawn >= 30u64 { break }
+                let bms = s.ed_breaks[bi]
+                let bx = (bms.to_f32() - s.ed_scroll_ms) * px_s / 1000.0
+                if bx < -2.0 || bx > grid_w + 2.0 { continue }
+                let is_sel = s.ed_sel_break == bi.to_i64()
+                let col = if is_sel { 0xffcf60u32 } else { 0xb784ffu32 }
+                let l_pad = v.style(ui.Style { pad: ui.Insets { left: std.num.max(0.0, bx), top: 0.0, right: 0.0, bottom: 0.0 } })
+                v.col("brk$brk_drawn", ui.Box { w: .Fill, h: .Fixed(roll_h), gap: 0.0, style: l_pad }) { mut v =>
+                    let chip_box = v.style(ui.Style {
+                        radius: 4.0, pad: ui.Insets.xy(5.0, 2.0)
+                        bg: .Some(rgb(if is_sel { 0xffcf60 } else { 0x4b3578 }))
+                    })
+                    let chip_txt = v.style(ui.Style {
+                        color: .Some(rgb(if is_sel { 0x16142a } else { 0xeee4ff }))
+                        font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD)
+                    })
+                    v.row("flag", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, style: chip_box }) { mut v =>
+                        v.text("t", "↵", chip_txt)
+                    }
+                    let line_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(col, if is_sel { 0.85 } else { 0.45 })) })
+                    v.rect("bar", ui.Box { w: .Fixed(if is_sel { 2.0 } else { 1.5 }), h: .Fixed(roll_h - 18.0), style: line_st })
+                }
+                brk_drawn += 1u64
+            }
+
+            // Layer 5: Visible Note Pills (interactive drag-and-drop note blocks with syllable labels!)
+            let notes_drawn = 0u64
+            for i in 0..s.ed_notes.len() {
+                if notes_drawn >= 120u64 { break }
+                let n = s.ed_notes[i]
+                if n.pitch > s.ed_top_pitch || n.pitch < bot_pitch { continue }
+                let nx1 = (n.start.to_f32() - s.ed_scroll_ms) * px_s / 1000.0
+                let nx2 = (n.end.to_f32() - s.ed_scroll_ms) * px_s / 1000.0
+                if nx2 <= 0.0 || nx1 >= grid_w { continue }
+                let draw_x = std.num.max(0.0, nx1)
+                let draw_r = std.num.min(grid_w, std.num.max(nx2, nx1 + 10.0))
+                let draw_w = std.num.max(8.0, draw_r - draw_x)
+                let draw_y = ED_RULER_H + (s.ed_top_pitch - n.pitch).to_f32() * ED_ROW_H + 1.0
+                let is_sel = s.ed_sel == i.to_i64()
+
+                let (fill_c, edge_c, txt_c) = if n.kind == "*" {
+                    (0xb8861bu32, 0xffd76au32, 0x161205u32)
+                } else if n.kind == "F" {
+                    (0x3a4058u32, 0x7e87a8u32, 0xe8eaf6u32)
+                } else if n.player == 2u64 {
+                    (0x6d4bb5u32, 0xd4adffu32, 0xf8f4ffu32)
+                } else {
+                    (0x1f826du32, 0x70f4cdu32, 0xf2fffbu32)
+                }
+                let pos_st = v.style(ui.Style { pad: ui.Insets { left: draw_x, top: draw_y, right: 0.0, bottom: 0.0 } })
+                let pill_st = v.style(ui.Style {
+                    radius: 4.5
+                    bg: .Some(rgb(fill_c))
+                    border_w: if is_sel { 2.0 } else { 1.0 }
+                    border: .Some(rgb(if is_sel { 0xffffff } else { edge_c }))
+                    clip_children: true
+                })
+                v.row("n$notes_drawn", ui.Box { w: .Fill, h: .Fill, style: pos_st }) { mut v =>
+                    v.row("pill", ui.Box { w: .Fixed(draw_w), h: .Fixed(ED_ROW_H - 2.0), align: .Center, style: pill_st }) { mut v =>
+                        if is_sel && draw_w >= 18.0 {
+                            let h_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 0.85)) })
+                            v.rect("hl", ui.Box { w: .Fixed(3.0), h: .Fill, style: h_st })
+                        }
+                        if draw_w >= 16.0 {
+                            let lbl = if n.kind == "F" { "(free)" }
+                                      else if s.form.no_lyrics { "" }
+                                      else if n.text.is_empty() { "♪" }
+                                      else if n.kind == "*" { "★ ${n.text}" }
+                                      else { n.text.clone() }
+                            let lbl_st = v.style(ui.Style {
+                                pad: ui.Insets.xy(4.0, 0.0)
+                                color: .Some(rgb(txt_c))
+                                font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+                            })
+                            v.text("syl", lbl, lbl_st)
+                        }
+                        v.space()
+                        if is_sel && draw_w >= 18.0 {
+                            let h_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 0.85)) })
+                            v.rect("hr", ui.Box { w: .Fixed(3.0), h: .Fill, style: h_st })
+                        }
+                    }
+                }
+                notes_drawn += 1u64
+            }
+
+            // Layer 6: Ghost Note while Dragging to Draw a New Note
+            if s.ed_drag_mode == "draw" && s.ed_draw_pitch <= s.ed_top_pitch && s.ed_draw_pitch >= bot_pitch {
+                let gx1 = std.num.max(0.0, (s.ed_draw_start.to_f32() - s.ed_scroll_ms) * px_s / 1000.0)
+                let gx2 = std.num.min(grid_w, (s.ed_draw_end.to_f32() - s.ed_scroll_ms) * px_s / 1000.0)
+                let gw = std.num.max(10.0, gx2 - gx1)
+                let gy_pos = ED_RULER_H + (s.ed_top_pitch - s.ed_draw_pitch).to_f32() * ED_ROW_H + 1.0
+                let gpos = v.style(ui.Style { pad: ui.Insets { left: gx1, top: gy_pos, right: 0.0, bottom: 0.0 } })
+                let gpill = v.style(ui.Style {
+                    radius: 4.5, bg: .Some(ui.Color.from_rgb(0x70f4cd, 0.45))
+                    border_w: 1.5, border: .Some(rgb(0xffffff))
+                })
+                v.row("draw-ghost", ui.Box { w: .Fill, h: .Fill, style: gpos }) { mut v =>
+                    v.rect("g", ui.Box { w: .Fixed(gw), h: .Fixed(ED_ROW_H - 2.0), style: gpill })
+                }
+            }
+
+            // Layer 7: Playhead Cursor across Ruler + Grid
+            let ph_x = (s.elapsed.to_f32() - s.ed_scroll_ms) * px_s / 1000.0
+            if ph_x >= -2.0 && ph_x <= grid_w + 2.0 {
+                let px_clamped = std.num.max(0.0, ph_x)
+                let ph_pad = v.style(ui.Style { pad: ui.Insets { left: px_clamped, top: 0.0, right: 0.0, bottom: 0.0 } })
+                v.col("playhead", ui.Box { w: .Fill, h: .Fixed(roll_h), gap: 0.0, style: ph_pad }) { mut v =>
+                    let head_st = v.style(ui.Style { radius: 3.0, bg: .Some(rgb(0xff6b8a)) })
+                    v.rect("cap", ui.Box { w: .Fixed(8.0), h: .Fixed(10.0), style: head_st })
+                    let line_st = v.style(ui.Style { bg: .Some(rgb(0xff6b8a)) })
+                    v.rect("needle", ui.Box { w: .Fixed(2.0), h: .Fixed(roll_h - 10.0), style: line_st })
+                }
+            }
+        }
+        v.on_input_masked(ui.InputMask.pointer().with(.Wheel)) { move e => .Send(.EdInput(move e)) }
+    }
+    let _ = dur
+}
+
+fn ed_inspector(s: State, mut v: ui.View<Msg>, total_w: f32) {
+    let bar_st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 8.0), bg: .Some(rgb(0x191d2d))
+        radius: 10.0, border_w: 1.0, border: .Some(rgb(0x2d3249))
+    })
+    v.row("ed-inspector", ui.Box { w: .Fixed(total_w), h: .Fixed(48.0), align: .Center, gap: 6.0, style: bar_st }) { mut v =>
+        if s.ed_sel >= 0i64 && s.ed_sel.to_u64() < s.ed_notes.len() {
+            let idx = s.ed_sel.to_u64()
+            let n = s.ed_notes[idx]
+            ed_mini_btn(mut v, "prev-n", "◀", .EdSelPrev, false)
+            ed_mini_btn(mut v, "next-n", "▶", .EdSelNext, false)
+            let spec = ui.FieldSpec { h: .Fixed(32.0), style: v.style(ui.Style {
+                radius: 6.0, bg: .Some(rgb(0x101320)), border_w: 1.0, border: .Some(rgb(0x525a7a))
+                color: .Some(rgb(0xf7f6ff)), pad: ui.Insets.xy(8.0, 5.0), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+            }) }
+            v.col("lyric-wrap", ui.Box { w: .Fixed(124.0) }) { mut v =>
+                v.field("insp-lyric", "Syllable / word", n.text, spec) { move val => .EdSelText(move val) }
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .EdSelNext)
+            }
+            ed_mini_btn(mut v, "nw", if n.new_word { "New word" } else { "Join syl" }, .EdSelNewWord, n.new_word)
+            ed_mini_btn(mut v, "hold", "~ Hold", .EdSelHold, n.text == "~")
+            ed_mini_btn(mut v, "k-norm", "Norm", .EdSelKind(":"), n.kind == ":")
+            ed_mini_btn(mut v, "k-gold", "★ Gold", .EdSelKind("*"), n.kind == "*")
+            ed_mini_btn(mut v, "k-free", "Free", .EdSelKind("F"), n.kind == "F")
+            ed_mini_btn(mut v, "p1", "P1", .EdSelPlayer(1u64), n.player == 1u64)
+            ed_mini_btn(mut v, "p2", "P2", .EdSelPlayer(2u64), n.player == 2u64)
+            ed_mini_btn(mut v, "oct-dn", "-8va", .EdSelPitch(-12i64), false)
+            ed_mini_btn(mut v, "st-dn", "-1", .EdSelPitch(-1i64), false)
+            let p_st = v.style(ui.Style { color: .Some(rgb(0x71ddbf)), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD) })
+            v.text("p-lbl", ed_pitch_name(n.pitch), p_st)
+            ed_mini_btn(mut v, "st-up", "+1", .EdSelPitch(1i64), false)
+            ed_mini_btn(mut v, "oct-up", "+8va", .EdSelPitch(12i64), false)
+            v.space()
+            let t_st = v.style(ui.Style { color: .Some(rgb(0xa3aac4)), font: ui.Font.sized(11.5, 0u8) })
+            v.text("t-lbl", "${format_clock_ms(n.start)} · ${n.end - n.start}ms", t_st)
+            ed_mini_btn(mut v, "split", "Split", .EdSplitNote, false)
+            ed_mini_btn(mut v, "dup", "Dup", .EdDupNote, false)
+            card_btn(mut v, "del-n", "Del", .EdDeleteSel, 3u8)
+        } else if s.ed_sel_break >= 0i64 && s.ed_sel_break.to_u64() < s.ed_breaks.len() {
+            let bms = s.ed_breaks[s.ed_sel_break.to_u64()]
+            let b_st = v.style(ui.Style { color: .Some(rgb(0xffcf60)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) })
+            v.text("b-lbl", "Lyric line break at ${format_clock_ms(bms)}", b_st)
+            ed_mini_btn(mut v, "bn-l", "-100ms", .EdSelNudge(-100i64), false)
+            ed_mini_btn(mut v, "bn-r", "+100ms", .EdSelNudge(100i64), false)
+            v.space()
+            card_btn(mut v, "del-b", "Delete Break", .EdDeleteSel, 3u8)
+        } else {
+            let tip_st = v.style(ui.Style { color: .Some(rgb(0x9ca3be)), font: ui.Font.sized(12.5, 0u8) })
+            let info = if s.ed_hover_on {
+                "Cursor: ${ed_pitch_name(s.ed_hover_pitch)} at ${format_clock_ms(s.ed_hover_ms)}   ·   Click & drag notes to move · Drag note edges to resize · Double-click grid to drop a note · Wheel scrolls timeline"
+            } else {
+                "Click & drag any note to move · Drag left/right edges to resize · Double-click empty space to drop a note · Right-click note for ★ Bonus · Space to play"
+            }
+            v.text("tip", info, tip_st)
+        }
+    }
+}
+
+fn editor_screen(s: State, mut v: ui.View<Msg>) {
+    // Global keyboard shortcuts (automatically yielded when a text field is focused)
+    v.key(ui.KeyIn.Space, ui.Mods {}, .EdPlayToggle)
+    v.key(ui.KeyIn.Delete, ui.Mods {}, .EdDeleteSel)
+    v.key(ui.KeyIn.Backspace, ui.Mods {}, .EdDeleteSel)
+    v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true }, .EdUndo)
+    v.key(ui.KeyIn.Char { ch: 'y' }, ui.Mods { cmd: true }, .EdRedo)
+    v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .EdRedo)
+    v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods { cmd: true }, .EdDupNote)
+    v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods {}, .EdSplitNote)
+    v.key(ui.KeyIn.Char { ch: 'l' }, ui.Mods {}, .EdToggleBreak)
+    v.key(ui.KeyIn.Up, ui.Mods {}, .EdSelPitch(1i64))
+    v.key(ui.KeyIn.Down, ui.Mods {}, .EdSelPitch(-1i64))
+    v.key(ui.KeyIn.Up, ui.Mods { shift: true }, .EdSelPitch(12i64))
+    v.key(ui.KeyIn.Down, ui.Mods { shift: true }, .EdSelPitch(-12i64))
+    v.key(ui.KeyIn.Left, ui.Mods {}, .EdSelNudge(-25i64))
+    v.key(ui.KeyIn.Right, ui.Mods {}, .EdSelNudge(25i64))
+
+    let vp = v.vp()
+    let total_w = std.num.max(820.0, vp.w - 32.0)
+
+    // 1. Top Header Bar
+    let top_st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 6.0), bg: .Some(rgb(0x181b2a))
+        radius: 10.0, border_w: 1.0, border: .Some(rgb(0x2a2e42))
+    })
+    v.row("ed-top", ui.Box { w: .Fixed(total_w), h: .Fixed(44.0), align: .Center, gap: 8.0, style: top_st }) { mut v =>
+        small_btn(mut v, "ed-back", "← Back", .EdBack, false)
+        let title_st = v.style(ui.Style { color: .Some(rgb(0xf5f5ff)), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) })
+        v.text("ed-title", trunc_str(s.title, 34u64), title_st)
+        ui.kit.badge(mut v, "ed-cnt", "${s.ed_notes.len()} notes", .Neutral, .Dark)
+        v.space()
+        ed_mini_btn(mut v, "undo", "↶ Undo", .EdUndo, false)
+        ed_mini_btn(mut v, "redo", "↷ Redo", .EdRedo, false)
+        ed_mini_btn(mut v, "bpm-dn", "−", .EdBpmDelta(-1i64), false)
+        let bpm_st = v.style(ui.Style { color: .Some(rgb(0xd7c8ff)), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD) })
+        v.text("bpm-val", "${s.ed_bpm} BPM", bpm_st)
+        ed_mini_btn(mut v, "bpm-up", "+", .EdBpmDelta(1i64), false)
+        ed_mini_btn(mut v, "raw-toggle", if s.ed_show_raw { "Visual Roll" } else { "Raw .txt" }, .EdToggleRaw, s.ed_show_raw)
+        let save_lbl = if s.ed_mode == "pack" { "Save Chart to Pack" } else { "Save & Add to Pack" }
+        btn(mut v, "ed-save", save_lbl, .EdSave, true)
+    }
+
+    if !s.error.is_empty() {
+        text(mut v, "ed-err", s.error, 13.0, 0xff9d9d, false)
+    }
+
+    // Raw .txt fallback view if toggled
+    if s.ed_show_raw {
+        v.scroll("ed-raw-scroll", ui.Box { w: .Fixed(total_w), h: .Fill, gap: 12.0 }) { mut v =>
+            draft(s, mut v)
+        }
+        return
+    }
+
+    // 2. Live Karaoke Preview Strip (Video / Cover + Live Scrolling Pitch & Lyrics)
+    let prev_h = 140.0
+    let prev_st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 7.0), bg: .Some(rgb(0x141726))
+        radius: 10.0, border_w: 1.0, border: .Some(rgb(0x2a2f46))
+    })
+    let media_w = if s.has_video { 216.0 } else { 126.0 }
+    let lane_w = std.num.max(360.0, total_w - media_w - 32.0)
+    v.row("ed-preview", ui.Box { w: .Fixed(total_w), h: .Fixed(prev_h), align: .Center, gap: 10.0, style: prev_st }) { mut v =>
+        let media_h = prev_h - 14.0
+        let box_st = v.style(ui.Style { bg: .Some(rgb(0x090a14)), radius: 8.0, clip_children: true, border_w: 1.0, border: .Some(rgb(0x2d3249)) })
+        v.stack("ed-stage", ui.Box { w: .Fixed(media_w), h: .Fixed(media_h), style: box_st }) { mut v =>
+            if s.frame > 0 {
+                v.image("vid", ui.Size { w: media_w, h: media_h }, s.image)
+            } else {
+                let cov = s.cover_ids.lookup(s.form.id) ?? ui.ImageId.none()
+                if !cov.is_none() {
+                    v.image("cov", ui.Size { w: media_w, h: media_h }, cov)
+                } else {
+                    let glyph_st = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xb7a1ff, 0.5)), font: ui.Font.aligned(34.0, ui.FACE_SEMIBOLD, .Center) })
+                    v.col("ph", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center }) { mut v =>
+                        v.text_box("g", "♪", .Fill, .Hug, glyph_st)
+                    }
+                }
+            }
+        }
+        v.col("ed-lanes", ui.Box { w: .Fixed(lane_w), gap: 4.0 }) { mut v =>
+            let duet = for n in s.ed_notes { if n.player == 2u64 { break true } } else { false }
+            if duet {
+                editor_preview_lane(s, mut v, lane_w, 33.0, 1u64, true, 0i64)
+                editor_preview_lane(s, mut v, lane_w, 33.0, 2u64, true, 0i64)
+            } else {
+                editor_preview_lane(s, mut v, lane_w, 84.0, 1u64, false, 0i64)
+            }
+        }
+    }
+
+    // 3. Transport + Scrollable Overview Minimap Timeline
+    let tr_st = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0), bg: .Some(rgb(0x181c2b))
+        radius: 9.0, border_w: 1.0, border: .Some(rgb(0x2a2f45))
+    })
+    let grid_w = std.num.max(320.0, total_w - ED_KEY_W)
+    let mini_w = std.num.max(180.0, total_w - 505.0)
+    v.row("ed-transport", ui.Box { w: .Fixed(total_w), h: .Fixed(40.0), align: .Center, gap: 6.0, style: tr_st }) { mut v =>
+        ed_mini_btn(mut v, "play-btn", if s.playing { "⏸ Pause" } else { "▶ Play" }, .EdPlayToggle, true)
+        ed_mini_btn(mut v, "start-btn", "|◀", .EdSeek(0u64), false)
+        ed_mini_btn(mut v, "phrase-btn", "↺ Phrase", .EdPlayPhrase, false)
+        let clk_st = v.style(ui.Style { color: .Some(rgb(0x71ddbf)), font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD) })
+        v.text("clock", "${format_clock_ms(s.elapsed)} / ${format_clock_ms(s.duration)}", clk_st)
+        ed_minimap(s, mut v, mini_w, grid_w)
+        ed_mini_btn(mut v, "z-out", "−", .EdZoom(0.78), false)
+        ed_mini_btn(mut v, "z-in", "+", .EdZoom(1.28), false)
+        ed_mini_btn(mut v, "follow", if s.ed_follow { "Follow ✓" } else { "Follow" }, .EdToggleFollow, s.ed_follow)
+    }
+
+    // 4. Tool & Quick Edit Strip
+    v.row("ed-tools", ui.Box { w: .Fixed(total_w), h: .Fixed(32.0), align: .Center, gap: 6.0 }) { mut v =>
+        ed_mini_btn(mut v, "t-sel", "Select / Drag", .EdTool("select"), s.ed_tool == "select")
+        ed_mini_btn(mut v, "t-drw", "+ Draw Notes", .EdTool("draw"), s.ed_tool == "draw")
+        let sep_st = v.style(ui.Style { color: .Some(rgb(0x525875)), font: ui.Font.sized(12.0, 0u8) })
+        v.text("s1", "|", sep_st)
+        ed_mini_btn(mut v, "sn-0", "Free", .EdSnap(0u64), s.ed_snap == 0u64)
+        ed_mini_btn(mut v, "sn-1", "1/16", .EdSnap(1u64), s.ed_snap == 1u64)
+        ed_mini_btn(mut v, "sn-2", "1/8", .EdSnap(2u64), s.ed_snap == 2u64)
+        ed_mini_btn(mut v, "sn-3", "1/4", .EdSnap(3u64), s.ed_snap == 3u64)
+        ed_mini_btn(mut v, "sn-4", "50ms", .EdSnap(4u64), s.ed_snap == 4u64)
+        v.text("s2", "|", sep_st)
+        ed_mini_btn(mut v, "act-add", "+ Note", .EdAddNote, false)
+        ed_mini_btn(mut v, "act-brk", "↵ Line Break", .EdToggleBreak, false)
+        ed_mini_btn(mut v, "sh-l", "All -50ms", .EdShiftAll(-50i64), false)
+        ed_mini_btn(mut v, "sh-r", "All +50ms", .EdShiftAll(50i64), false)
+        v.text("s3", "|", sep_st)
+        ed_mini_btn(mut v, "pl-1", "P1", .EdPlayer(1u64), s.ed_player == 1u64)
+        ed_mini_btn(mut v, "pl-2", "P2", .EdPlayer(2u64), s.ed_player == 2u64)
+        v.space()
+        if !s.status.is_empty() {
+            let st_txt = v.style(ui.Style { color: .Some(rgb(0x71ddbf)), font: ui.Font.sized(11.5, 0u8) })
+            v.text("ed-st", trunc_str(s.status, 42u64), st_txt)
+        }
+    }
+
+    // 5. Interactive Drag-and-Drop Piano Roll + Bottom Horizontal Scrollbar
+    let chrome_h = if s.client_titlebar { 450.0 } else { 412.0 }
+    let avail_h = std.num.max(216.0, vp.h - chrome_h)
+    let rows = std.num.clamp((avail_h / ED_ROW_H).to_i64(), 12i64, 26i64)
+    ed_piano_roll(s, mut v, total_w, rows)
+    v.row("ed-scroll-row", ui.Box { w: .Fixed(total_w), align: .Center, gap: 0.0 }) { mut v =>
+        v.spacer("key-sp", .Fixed(ED_KEY_W), .Fixed(14.0))
+        ed_scrollbar(s, mut v, grid_w)
+    }
+
+    // 6. Selected Note / Break Inspector Bar
+    ed_inspector(s, mut v, total_w)
+}

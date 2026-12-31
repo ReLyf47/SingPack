@@ -88,8 +88,13 @@ encode from a local source file or **Re-encode current .bk2** to re-encode the
 packaged video in place using clean single-pass 4-slice Bink 2. Scoring and
 the game's final presentation still require testing on the console.
 
-Select a VP9 or H.264 MP4 in **Review song**. SingPack encodes the picture
-as Bink 2 at 1280×720 and 25 fps, using the selected audio separately.
+Select any local video file (MP4, MKV, WebM, MOV, AVI, WMV, ASF, FLV, MPEG,
+TS/M2TS, VOB, MXF, RM/RMVB, ProRes, DNxHD, DV, Bink, Smacker, animated GIF/APNG,
+raw H.264/HEVC/AV1/VVC/AVS3/EVC streams, and more). SingPack deinterlaces
+interlaced footage, normalizes anamorphic aspect ratios, and encodes the picture
+as Bink 2 at 1280×720 and 25 fps, using the selected audio separately. Use
+**Show all files** in the file picker to select uncommon/extensionless files or
+extract audio directly from a video container.
 The desktop preview decodes that packaged video at 384×216 and 12.5 fps,
 keeping about two seconds of frames. You can move the pack or remove the
 original source video after import. On Linux, audio streams to the system
@@ -193,7 +198,7 @@ This project uses the universal romanizer software 'uroman' written by Ulf Hermj
 ## Building the applications
 
 Start in the repository root on x64 Linux. Use the Python environment above.
-Install the .NET 10 SDK, curl, GNU coreutils, unzip, CMake, Ninja, make,
+Install the .NET 10 SDK, curl, GNU coreutils, unzip, CMake, Meson, Ninja, make,
 pkg-config, NASM, musl-gcc and the x86_64-w64-mingw32 toolchain. The Windows
 build also needs Wine, ImageMagick, wixl, msiextract and pip. See the top of
 `scripts/ffmpeg.sh` if your system stores runtime license files elsewhere.
@@ -224,7 +229,13 @@ and `dist/SingPack-Windows-x64.msi`. For a Linux-only build, skip the Windows
 FFmpeg, UI and packaging commands. The Windows script uses an isolated Wine
 prefix and the Windows CPython distribution.
 
-The FFmpeg builds decode local audio, images, VP9 and H.264. PkgTool runs
+The bundled Mobipeg FFmpeg/FFprobe builds enable all native demuxers, decoders,
+parsers and bitstream filters plus static `dav1d` (AV1/AVIF), `bzip2`, `liblzma`,
+`liblc3`, `codec2`, `uavs3d` (AVS3) and `xevd` (MPEG-5 EVC), paired with static
+`xmp-decode` (`libxmp`, 60+ tracker/module formats), a built-in MIDI/KAR/RMI
+synthesizer, and automatic fallback to host decoders (system FFmpeg, vgmstream,
+FluidSynth, TiMidity, SoX, sidplayfp, adplay, mpv, VLC, GStreamer, ImageMagick)
+when installed. PkgTool runs
 as a separate process. Windows uses the original LibOrbisPkg v0.2 CLI. Linux uses the same
 release's C# source retargeted to .NET 10 for current OpenSSL and ICU
 compatibility. Both include tool source archives, notices and build scripts.

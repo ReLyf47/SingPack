@@ -8,7 +8,8 @@ icon = str(root / "build/windows/SingPack.ico")
 site = Path(sysconfig.get_path("purelib"))
 datas, binaries, hidden = collect_all("sherpa_onnx")
 for item in ("LEGAL.md", "LICENSE", "docs/USAGE.md", "docs/PACKAGING.md", "docs/TOOLING.md", "docs/DESKTOP.md"):
-    datas.append((str(root / item), str(Path(item).parent)))
+    if (root / item).is_file():
+        datas.append((str(root / item), str(Path(item).parent)))
 
 tools = root / "build/tools/windows"
 datas.extend([

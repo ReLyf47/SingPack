@@ -23,10 +23,10 @@ from audio, preview the lyrics and pitch bars, then build and validate a DLC pac
 | Start with | What SingPack does |
 | --- | --- |
 | UltraStar `.txt` chart | Converts lyrics and notes, preserves duet parts and adjusts the singing range by whole octaves. |
-| FLAC, MP3, WAV, Ogg or M4A | **Auto chart** estimates a single vocal melody and creates an editable UltraStar draft. |
+| Any audio format | **Auto chart** decodes free, proprietary, open-source and abandoned audio (FLAC, MP3, WAV, Ogg, M4A, Opus, WMA, AIFF, APE, WV, TAK, TTA, MPC, SHN, DSD/DSF/DFF, AC-3, DTS, TrueHD, AMR, RealAudio, ATRAC, game audio, MIDI/KAR/RMI, 60+ tracker modules & more) and creates an editable UltraStar draft. |
 | A title or artist | [**Download**](docs/DESKTOP.md#find-a-song) lets you copy a YouTube link, use a result with local audio, or download a CC0 or public-domain recording from Internet Archive. |
 | A folder of songs | **Library** imports one song per subfolder and prefers a `[MULTI]` duet chart when present. |
-| VP9 or H.264 video in MP4 | Converts the picture to Bink 2 at 720p and 25 fps. The selected audio supplies the soundtrack. |
+| Any video format | Converts any local video (MP4, MKV, WebM, MOV, AVI, WMV, ASF, FLV, MPEG, TS/M2TS, VOB, MXF, RM/RMVB, ProRes, DNxHD, DV, Bink, Smacker, H.264/HEVC/AV1/VVC/VP8/VP9/Theora/MPEG-1/2/4/VC-1/AVS3/EVC, GIF/APNG & more) to Bink 2 at 720p and 25 fps. The selected audio supplies the soundtrack. |
 | An extracted DLC pack | Adds songs alongside the existing catalog. Duplicate song IDs require a new ID before import. |
 
 ## Get started
@@ -42,7 +42,10 @@ in `dist/` on an x86-64 Linux build host.
 | Linux x86-64 | `SingPack-Linux-x64` |
 
 The desktop builds include Python, [yt-dlp](https://github.com/yt-dlp/yt-dlp), the [Mobipeg](https://github.com/quatric/mobipeg)
-fork of FFmpeg and FFprobe, the chart models and LibOrbisPkg PkgTool.
+fork of FFmpeg and FFprobe (built with all native demuxers, decoders, parsers and
+bitstream filters plus `dav1d`, `bzip2`, `liblzma`, `liblc3`, `codec2`, `uavs3d`
+and `xevd`), `xmp-decode` (libxmp) for tracker modules, a built-in MIDI/KAR/RMI
+synthesizer, the chart models and LibOrbisPkg PkgTool.
 On Linux run `chmod +x SingPack-Linux-x64` before first launch. Video works without Wine.
 
 ### Build your first pack

@@ -37,8 +37,6 @@ Verify before acting. Failing these makes every later step meaningless.
 | Console reachable | `curl --list-only "ftp://<ip>:2121/user/app/"` |
 | Game installed as FPKG | `/user/addcont/CUSA46879/LS2025FRADLC0000/ac.pkg` exists |
 
-The user must hold a lawful copy of the game and of any music converted. See
-[LEGAL.md](LEGAL.md). Do not assist in redistributing built packs.
 
 ## 2. Tools
 
@@ -238,10 +236,3 @@ accepted. Confirmed on hardware.
 **Unresolved.** What the `feat` tag on a `segments` interval means. It is not the
 second voice: solo songs carry it, and every tagged section is full of notes.
 The converter emits sections untagged.
-
-## 7. Scope
-
-Do not: redistribute built packs, help source copyrighted recordings, publish
-extracted retail songs, or bypass any protection measure. The formats here were
-read from a filesystem the console mounts in the clear; nothing was decrypted.
-[LEGAL.md](LEGAL.md) is the full statement. The code itself is MIT, see [LICENSE](LICENSE).

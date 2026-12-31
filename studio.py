@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import letssing as core
+import media_formats
 import package_pack
 import preview
 
@@ -37,10 +38,92 @@ MODELS = TOOLS / "models"
 PKG = TOOLS / "pkgtool" / ("PkgTool.exe" if os.name == "nt" else "PkgTool.Core")
 if not PKG.is_file():
     PKG = shutil.which("PkgTool.Core") or shutil.which("PkgTool")
-AUDIO_EXTS = (".mp3", ".ogg", ".flac", ".wav", ".aac", ".m4a", ".opus", ".wma")
+COVER_THUMB_SIZE = 160
+AUDIO_EXTS = media_formats.AUDIO_EXTENSIONS
+VIDEO_EXTS = media_formats.VIDEO_EXTENSIONS
+COVER_EXTS = media_formats.COVER_EXTENSIONS
 MEDIA = {"chart": ".txt", "audio": " ".join(AUDIO_EXTS),
-         "video": ".mp4 .m4v .mov .mkv .webm",
-         "cover": ".jpg .jpeg .png .bmp .webp .avif"}
+         "video": " ".join(VIDEO_EXTS),
+         "cover": " ".join(COVER_EXTS)}
+
+
+def _decode_cover_rgba(src: Path, dst: Path, rev_file: Path, rev: int) -> bool:
+    """Decode any cover image into a cached 160x160 RGBA thumbnail atomically."""
+    if not src.is_file():
+        return False
+    try:
+        if rev_file.is_file() and dst.is_file() and rev_file.read_text(encoding="utf-8").strip() == str(rev):
+            if dst.stat().st_size == COVER_THUMB_SIZE * COVER_THUMB_SIZE * 4:
+                return True
+    except OSError:
+        pass
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return False
+    scale = (
+        f"scale={COVER_THUMB_SIZE}:{COVER_THUMB_SIZE}:force_original_aspect_ratio=increase,"
+        f"crop={COVER_THUMB_SIZE}:{COVER_THUMB_SIZE}"
+    )
+    cmd = [ffmpeg, "-v", "error", "-protocol_whitelist", "file", "-i", str(src),
+           "-map", "0:v:0", "-vf", scale, "-frames:v", "1", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    expected = COVER_THUMB_SIZE * COVER_THUMB_SIZE * 4
+    if proc.returncode != 0 or len(proc.stdout) != expected:
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(".tmp")
+    tmp.write_bytes(proc.stdout)
+    tmp.replace(dst)
+    rev_file.write_text(str(rev), encoding="utf-8")
+    return True
+
+
+def stage_pack_covers(pack: Path, songs: list[dict], session: Path | None, *, limit_sync: int = 36, ids: list[str] | None = None) -> None:
+    """Annotate each song with cover_rev and decode RGBA thumbnails into session/covers/."""
+    targets = []
+    wanted = set(ids) if ids is not None else None
+    covers_dir = (session / "covers") if session else None
+    for entry in songs:
+        sid = entry["id"]
+        cover_path = pack / "Songs" / "covers" / f"{sid}.png"
+        if cover_path.is_file():
+            try:
+                rev = max(1, cover_path.stat().st_mtime_ns // 1_000_000)
+            except OSError:
+                rev = 1
+            entry["cover_rev"] = rev
+            if covers_dir is not None and (wanted is None or sid in wanted):
+                targets.append((cover_path, covers_dir / f"{sid}.rgba", covers_dir / f"{sid}.rev", rev))
+        else:
+            entry["cover_rev"] = 0
+    if not targets:
+        return
+    immediate = targets[:limit_sync] if wanted is None else targets
+    rest = targets[limit_sync:] if wanted is None else []
+    workers = min(6, max(1, os.cpu_count() or 2), len(immediate))
+    if workers <= 1:
+        for item in immediate:
+            _decode_cover_rgba(*item)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(lambda it: _decode_cover_rgba(*it), immediate))
+    if rest:
+        def warm_rest():
+            for item in rest:
+                with contextlib.suppress(OSError):
+                    _decode_cover_rgba(*item)
+        threading.Thread(target=warm_rest, daemon=True).start()
+
+
+def _require_decodable_audio(audio: Path) -> None:
+    """Verify `audio` is a local file carrying decodable audio in any supported format."""
+    if not audio.is_file():
+        raise ValueError("Invalid source audio file.")
+    try:
+        if core.probe_duration(audio) <= 0:
+            raise ValueError("Invalid source audio file.")
+    except (core.BuildError, OSError, ValueError) as exc:
+        raise ValueError(f"Unsupported or unreadable source audio file ({audio.name}).") from exc
 
 
 
@@ -106,8 +189,7 @@ def auto_chart(action, data, progress=None):
                         raise ValueError("Keep downloaded media beside the recording.")
                     result["chart"] = f"#{key.upper()}:{asset.name}\n" + result["chart"]
         return result
-    if audio.suffix.lower() not in AUDIO_EXTS:
-        raise ValueError("Invalid source audio file.")
+    _require_decodable_audio(audio)
     chart = _save_chart_file(audio, data["text"])
     try:
         info = inspect_chart(chart, {})
@@ -130,7 +212,7 @@ def _save_chart_file(audio: Path, text: str) -> Path:
     return chart
 
 
-def browse(folder, kind, *, fallback=False):
+def browse(folder, kind, *, fallback=False, show_all=False):
     target = folder.expanduser()
     if fallback:
         if target.is_file():
@@ -153,7 +235,7 @@ def browse(folder, kind, *, fallback=False):
         if file.name.startswith("."):
             continue
         directory = file.is_dir()
-        if directory or (file.suffix.lower() in allowed and file.is_file()):
+        if directory or (file.is_file() and ((show_all and kind != "folder") or file.suffix.lower() in allowed)):
             entries.append({"name": file.name, "path": str(file), "folder": directory})
     entries.sort(key=lambda e: (not e["folder"], e["name"].casefold()))
     return {"path": str(folder), "parent": str(folder.parent), "entries": entries}
@@ -272,8 +354,7 @@ def commit_draft(pack, songs, data, progress=None):
     audio = Path(data["audio"]).expanduser().resolve(strict=True)
     if not audio.is_file() or audio.is_relative_to(pack):
         raise ValueError("Choose a local audio file outside your pack.")
-    if audio.suffix.lower() not in AUDIO_EXTS:
-        raise ValueError("Invalid source audio file.")
+    _require_decodable_audio(audio)
     # Pre-validate the draft text before saving a file beside the audio.
     with tempfile.TemporaryDirectory() as folder:
         probe_chart = Path(folder) / "draft.txt"
@@ -577,6 +658,326 @@ def save_song_chart(pack: Path, catalog: dict, data: dict, progress=None) -> Non
         progress(1.0, "Chart updated", song_id)
 
 
+def load_editor(pack: Path | None, songs: list[dict] | None, data: dict, *, session: Path | None = None) -> dict:
+    """Load a packaged song, UltraStar .txt, draft text, or blank audio into the Chart Editor."""
+    mode = str(data.get("mode") or "pack").strip()
+    if mode == "pack":
+        if pack is None or songs is None:
+            raise ValueError("Open a pack before editing a song chart.")
+        song, audio = _pack_song_audio(pack, songs, data["id"])
+        duration = round(1000 * core.probe_duration(audio))
+        if duration <= 0:
+            raise core.BuildError("The song contains no audio.")
+        parsed = preview.describe_editor_pack(pack, song["id"], duration)
+        video = pack / "Songs" / "videos" / f"{song['id']}.bk2"
+        has_video = video.is_file()
+        wf_len = preview.waveform(audio, duration, session / "waveform.bin") if session else 0
+        return {
+            "editor_notes": parsed["notes"],
+            "breaks": parsed["breaks"],
+            "bpm": parsed["bpm"],
+            "no_lyrics": parsed["no_lyrics"],
+            "duration": duration,
+            "has_video": has_video,
+            "title": song.get("title", ""),
+            "artist": song.get("artist", ""),
+            "id": song["id"],
+            "waveform_len": wf_len,
+            "status": f"{len(parsed['notes'])} notes · {parsed['bpm']} BPM",
+        }
+
+    if mode == "import":
+        chart = Path(data["chart"]).expanduser().resolve(strict=True)
+        info = inspect_chart(chart, data)
+        audio_str = data.get("audio") or info.get("audio") or ""
+        if not audio_str:
+            raise ValueError("Select the audio file or set #MP3 in the chart.")
+        audio = Path(audio_str).expanduser().resolve(strict=True)
+        _require_decodable_audio(audio)
+        duration = round(1000 * core.probe_duration(audio))
+        raw_text = core.read_text(chart)
+        parsed = preview.describe_editor_ultrastar(raw_text, duration)
+        wf_len = preview.waveform(audio, duration, session / "waveform.bin") if session else 0
+        video_str = data.get("video") if data.get("video") is not None else info.get("video", "")
+        has_video = bool(video_str and Path(video_str).expanduser().is_file())
+        return {
+            "editor_notes": parsed["notes"],
+            "breaks": parsed["breaks"],
+            "bpm": parsed["bpm"],
+            "no_lyrics": bool(data.get("no_lyrics", parsed["no_lyrics"])),
+            "duration": duration,
+            "has_video": has_video,
+            "title": parsed.get("title") or info.get("title", ""),
+            "artist": parsed.get("artist") or info.get("artist", ""),
+            "id": data.get("id") or info.get("id", ""),
+            "audio": str(audio),
+            "waveform_len": wf_len,
+            "status": f"{len(parsed['notes'])} notes · {parsed['bpm']} BPM",
+        }
+
+    # mode == "draft" (new song blank chart OR existing autochart draft)
+    audio_str = str(data.get("audio") or "").strip()
+    if not audio_str:
+        raise ValueError("Choose a local audio file first.")
+    audio = Path(audio_str).expanduser().resolve(strict=True)
+    if pack is not None and audio.is_relative_to(pack):
+        raise ValueError("Choose a local audio file outside your pack.")
+    _require_decodable_audio(audio)
+    duration = round(1000 * core.probe_duration(audio))
+    if duration <= 0:
+        raise core.BuildError("The song contains no audio.")
+    wf_len = preview.waveform(audio, duration, session / "waveform.bin") if session else 0
+    video_str = str(data.get("video") or "").strip()
+    has_video = bool(video_str and Path(video_str).expanduser().is_file())
+    text = str(data.get("text") or "").strip()
+    if text:
+        parsed = preview.describe_editor_ultrastar(text, duration)
+        notes = parsed["notes"]
+        breaks = parsed["breaks"]
+        bpm = parsed["bpm"]
+        no_lyrics = bool(data.get("no_lyrics", parsed["no_lyrics"]))
+        title = (data.get("title") or "").strip() or parsed.get("title", "")
+        artist = (data.get("artist") or "").strip() or parsed.get("artist", "")
+        status = f"{len(notes)} notes · {bpm} BPM"
+    else:
+        import autochart
+        tags = autochart.audio_tags(audio)
+        det_artist, det_title, _ = autochart.track_info(audio, data, tags)
+        title = (data.get("title") or "").strip() or det_title or audio.stem
+        artist = (data.get("artist") or "").strip() or det_artist or "Unknown artist"
+        notes = []
+        breaks = []
+        bpm = 120
+        no_lyrics = bool(data.get("no_lyrics", False))
+        status = "Blank chart ready. Double-click or use Draw mode to place notes."
+    return {
+        "editor_notes": notes,
+        "breaks": breaks,
+        "bpm": bpm,
+        "no_lyrics": no_lyrics,
+        "duration": duration,
+        "has_video": has_video,
+        "title": title,
+        "artist": artist,
+        "id": (data.get("id") or "").strip(),
+        "audio": str(audio),
+        "waveform_len": wf_len,
+        "status": status,
+    }
+
+
+def save_editor_chart(pack: Path, catalog: dict, data: dict, progress=None) -> None:
+    """Atomically write exact-millisecond VXLA charts and musical BPM beats for a packaged song."""
+    song_id = data["id"]
+    song, audio = _pack_song_audio(pack, catalog["songs"], song_id)
+    files = {sub: pack / "Songs" / sub / template.format(id=song_id)
+             for sub, template in core.SONG_FILES.items()}
+    catalog_file = core.catalog_path(pack)
+    modified = catalog_file.stat().st_mtime_ns
+    stage = pack / "_stage"
+    if any(p.resolve() != p for p in (*files.values(), stage)):
+        raise ValueError("Song files and staging must be inside this pack.")
+    stage.mkdir(exist_ok=True)
+
+    editor_notes = list(data.get("editor_notes") or [])
+    breaks = [int(b) for b in (data.get("breaks") or [])]
+    bpm = max(40, min(240, int(data.get("bpm") or 120)))
+    no_lyrics = bool(data.get("no_lyrics", False))
+    bonus = bool(data.get("bonus", True))
+    duration = core.probe_duration(audio)
+    language = _read_existing_language(files["vxla"])
+
+    with tempfile.TemporaryDirectory(dir=stage) as folder:
+        work = Path(folder)
+        if progress:
+            progress(0.30, "Building VXLA charts", song_id)
+        solo_xml = preview.build_editor_vxla(
+            editor_notes, breaks, duration,
+            language=language, bonus_notes=bonus, feat=False, no_lyrics=no_lyrics,
+        )
+        feat_xml = preview.build_editor_vxla(
+            editor_notes, breaks, duration,
+            language=language, bonus_notes=bonus, feat=True, no_lyrics=no_lyrics,
+        )
+        solo_file = work / f"{song_id}.vxla"
+        feat_file = work / f"{song_id}_feat.vxla"
+        solo_file.write_bytes(solo_xml.encode("utf-8"))
+        feat_file.write_bytes(feat_xml.encode("utf-8"))
+        beats = core.build_beats(song_id, float(bpm), duration)
+        beats_file = work / f"{song_id}.json"
+        beats_file.write_text(json.dumps(beats, indent=1, ensure_ascii=False), encoding="utf-8")
+
+        for key in ("title", "artist"):
+            val = (data.get(key) or "").strip()
+            if val:
+                song[key] = val
+        if any(int(n.get("player", 1)) == 2 for n in editor_notes):
+            song["coopfriendly"] = "Coop"
+
+        if core.catalog_path(pack) != catalog_file or catalog_file.stat().st_mtime_ns != modified:
+            raise ValueError("The pack changed during conversion. Reopen it before saving.")
+        project = pack / "Project.gp4"
+        changes = {
+            files["vxla"]: solo_file,
+            files["vxla_feat"]: feat_file,
+            files["beats"]: beats_file,
+            catalog_file: None,
+            project: shutil.copy2(project, work / project.name) if project.is_file() else None,
+        }
+        backup = Path(tempfile.mkdtemp(dir=stage))
+        try:
+            with contextlib.ExitStack() as undo:
+                for i, (path, replacement) in enumerate(changes.items()):
+                    if path.exists():
+                        if not path.is_file():
+                            raise ValueError(f"Expected a file at {path}.")
+                        saved = path.replace(backup / f"{i}-{path.name}")
+                        undo.callback(saved.replace, path)
+                    else:
+                        undo.callback(path.unlink, missing_ok=True)
+                    if replacement:
+                        path.parent.mkdir(exist_ok=True)
+                        replacement.replace(path)
+                if progress:
+                    progress(0.85, "Updating Project.gp4", song_id)
+                core.save_catalog(pack, catalog)
+                run("gp4", pack)
+                undo.pop_all()
+        finally:
+            shutil.rmtree(backup, ignore_errors=True)
+    if progress:
+        progress(1.0, "Chart saved", song_id)
+
+
+def commit_editor_chart(pack: Path, songs: list[dict], data: dict, progress=None) -> dict:
+    """Save editor chart as an UltraStar .txt beside audio, encode media, and write exact VXLA + beats."""
+    audio_str = str(data.get("audio") or "").strip()
+    if not audio_str:
+        raise ValueError("Choose a local audio file outside your pack.")
+    audio = Path(audio_str).expanduser().resolve(strict=True)
+    if not audio.is_file() or audio.is_relative_to(pack):
+        raise ValueError("Choose a local audio file outside your pack.")
+    _require_decodable_audio(audio)
+    duration = core.probe_duration(audio)
+    duration_ms = round(1000 * duration)
+
+    editor_notes = list(data.get("editor_notes") or [])
+    breaks = [int(b) for b in (data.get("breaks") or [])]
+    bpm = max(40, min(240, int(data.get("bpm") or 120)))
+    no_lyrics = bool(data.get("no_lyrics", False))
+    bonus = bool(data.get("bonus", True))
+    title = (data.get("title") or "").strip() or audio.stem
+    artist = (data.get("artist") or "").strip() or "Unknown artist"
+
+    cover_str = str(data.get("cover") or "").strip()
+    video_str = str(data.get("video") or "").strip()
+    for src_val in (cover_str, video_str):
+        if src_val:
+            resolved = Path(src_val).expanduser().resolve()
+            if not resolved.is_file() or resolved.is_relative_to(pack):
+                raise ValueError("Move source files outside the pack. Its entire folder goes into Project.gp4.")
+
+    try:
+        derived_id = core.song_id_from_title(core.clean_title(title))
+    except core.BuildError:
+        derived_id = ""
+    song_id = (data.get("id") or "").strip() or derived_id
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", song_id):
+        raise ValueError("Use letters A–Z, numbers, underscores or hyphens for the song ID.")
+    if any(s["id"].casefold() == song_id.casefold() for s in songs):
+        raise ValueError(f"{song_id} is in use. Choose a different song ID.")
+    if data.get("preview-start") not in ("", None):
+        preview_start(data["preview-start"], audio)
+
+    # Validate chart before creating files.
+    txt_content = preview.editor_to_ultrastar(editor_notes, breaks, {
+        "title": title, "artist": artist, "mp3": audio.name,
+        "bpm": bpm, "no_lyrics": no_lyrics, "duration": duration_ms,
+        "year": data.get("year", ""),
+    })
+    solo_xml = preview.build_editor_vxla(
+        editor_notes, breaks, duration,
+        language="english", bonus_notes=bonus, feat=False, no_lyrics=no_lyrics,
+    )
+    feat_xml = preview.build_editor_vxla(
+        editor_notes, breaks, duration,
+        language="english", bonus_notes=bonus, feat=True, no_lyrics=no_lyrics,
+    )
+
+    chart = _save_chart_file(audio, txt_content)
+    is_duet = any(int(n.get("player", 1)) == 2 for n in editor_notes)
+    song_data = dict(
+        data,
+        chart=str(chart),
+        id=song_id,
+        audio=str(audio),
+        cover=str(Path(cover_str).expanduser().resolve()) if cover_str else "",
+        video=str(Path(video_str).expanduser().resolve()) if video_str else "",
+        transpose="0",
+        coop=bool(data.get("coop", False)) or is_duet,
+        **{"no-bonus-notes": not bonus, "no_lyrics": no_lyrics},
+    )
+    try:
+        res = add_song(pack, songs, song_data, progress=progress, refresh_gp4=False)
+        # Overwrite with exact millisecond VXLA and real musical BPM beats.
+        (pack / "Songs" / "vxla" / f"{song_id}.vxla").write_bytes(solo_xml.encode("utf-8"))
+        (pack / "Songs" / "vxla_feat" / f"{song_id}_feat.vxla").write_bytes(feat_xml.encode("utf-8"))
+        beats = core.build_beats(song_id, float(bpm), duration)
+        (pack / "Songs" / "beats" / f"{song_id}.json").write_text(
+            json.dumps(beats, indent=1, ensure_ascii=False), encoding="utf-8",
+        )
+        if progress:
+            progress(0.98, "Updating Project.gp4", song_id)
+        run("gp4", pack)
+        if progress:
+            progress(1.0, "Song added", song_id)
+        return res
+    except Exception:
+        chart.unlink(missing_ok=True)
+        raise
+
+
+def play_draft(data: dict, session: Path | None) -> dict:
+    """Play a local audio file (and optional local video) from start_ms for draft/editor preview."""
+    audio_str = str(data.get("audio") or "").strip()
+    if not audio_str:
+        raise ValueError("Choose a local audio file to preview.")
+    audio = Path(audio_str).expanduser().resolve(strict=True)
+    _require_decodable_audio(audio)
+    duration = round(1000 * core.probe_duration(audio))
+    if duration <= 0:
+        raise core.BuildError("The song contains no audio.")
+    start_ms = max(0, min(int(data.get("start_ms") or 0), max(0, duration - 50)))
+
+    no_lyrics = bool(data.get("no_lyrics", False))
+    if data.get("editor_notes") is not None:
+        notes = preview.editor_to_preview_notes(
+            data["editor_notes"], data.get("breaks") or [], duration, no_lyrics=no_lyrics,
+        )
+    elif (data.get("text") or "").strip():
+        parsed = preview.describe_editor_ultrastar(data["text"], duration)
+        notes = preview.editor_to_preview_notes(
+            parsed["notes"], parsed["breaks"], duration,
+            no_lyrics=no_lyrics or parsed["no_lyrics"],
+        )
+    else:
+        notes = []
+
+    result: dict = {"notes": notes, "duration": duration, "start_ms": start_ms, "frames": 0}
+    preview.play(audio, start_ms=start_ms, session=session)
+    video_str = str(data.get("video") or "").strip()
+    if session and video_str:
+        video = Path(video_str).expanduser().resolve()
+        if video.is_file():
+            try:
+                frames_dir = session / "frames"
+                frames_dir.mkdir(exist_ok=True)
+                result["frames"] = preview.frames(video, frames_dir, duration, start_ms=start_ms)
+            except (OSError, core.BuildError, subprocess.SubprocessError):
+                result["status"] = "Video unavailable. Showing the chart over black."
+    return result
+
+
 def shift_song_timing(pack: Path, catalog: dict, data: dict, progress=None) -> dict:
     """Atomically shift a packaged song's VXLA lyric/note timing and refresh Project.gp4."""
     song_id = data["id"]
@@ -796,9 +1197,37 @@ def dispatch(action, data, *, session=None, progress=None):
                 "genre": core.GENRES, "gender": core.GENDERS,
                 "difficulty": core.DIFFICULTIES, "theme": core.THEMES}
     if action in ("browse", "browse-open"):
-        return browse(Path(data["path"]), data["kind"], fallback=action == "browse-open")
+        return browse(Path(data["path"]), data["kind"],
+                      fallback=action == "browse-open", show_all=bool(data.get("show_all", False)))
     if action == "probe-audio":
         return probe_audio(data)
+    if action == "play-draft":
+        return play_draft(data, session)
+    if action == "editor-to-text":
+        text = preview.editor_to_ultrastar(
+            list(data.get("editor_notes") or []),
+            [int(b) for b in (data.get("breaks") or [])],
+            {
+                "title": data.get("title", ""),
+                "artist": data.get("artist", ""),
+                "mp3": Path(data["audio"]).name if data.get("audio") else "",
+                "bpm": data.get("bpm", 120),
+                "no_lyrics": bool(data.get("no_lyrics", False)),
+                "duration": int(data.get("duration") or 0),
+                "year": data.get("year", ""),
+            },
+        )
+        return {"lines": text.splitlines()}
+    if action == "text-to-editor":
+        duration = int(data.get("duration") or 0)
+        parsed = preview.describe_editor_ultrastar(data["text"], duration)
+        return {
+            "editor_notes": parsed["notes"],
+            "breaks": parsed["breaks"],
+            "bpm": parsed["bpm"],
+            "no_lyrics": parsed["no_lyrics"],
+            "status": f"{len(parsed['notes'])} notes · {parsed['bpm']} BPM",
+        }
     if action == "search":
         if progress:
             progress(0.0, f"Searching {'YouTube' if data['provider'] == 'youtube' else 'Internet Archive'}…",
@@ -837,6 +1266,11 @@ def dispatch(action, data, *, session=None, progress=None):
         return downloader.download(data["source"], pack, progress=progress)
     if action in ("create", "pack"):
         return {"path": str(pack), "name": pack.name, "songs": songs}
+    if action == "covers":
+        stage_pack_covers(pack, songs, session, ids=data.get("ids") or None)
+        return {"path": str(pack), "name": pack.name, "songs": songs}
+    if action == "load-editor":
+        return load_editor(pack, songs, data, session=session)
     if action == "check":
         lines = run("check", pack).splitlines()
         report = {"summary": lines.pop(), "issues": [], "warnings": []}
@@ -852,22 +1286,28 @@ def dispatch(action, data, *, session=None, progress=None):
         if not path.resolve().is_relative_to(pack):
             raise ValueError("The media must be inside this pack.")
         if action == "play":
-            return play_song(pack, song_id, path, session)
+            start_ms = max(0, int(data.get("start_ms") or 0))
+            return play_song(pack, song_id, path, session, start_ms=start_ms)
         return path.read_bytes()
     if action in ("song-lyrics", "rescan-both", "rescan-vocals", "resync-lyrics"):
         return rescan_or_resync_song(pack, songs, action, data, progress=progress)
-    if action in ("gp4", "add", "commit-draft", "batch-all", "edit", "delete",
-                  "save-song-chart", "shift-lyrics", "reencode-video", "build"):
+    if action in ("gp4", "add", "commit-draft", "commit-editor-chart", "batch-all", "edit", "delete",
+                  "save-song-chart", "save-editor-chart", "shift-lyrics", "reencode-video", "build"):
         if any(p.is_symlink() for p in pack.rglob("*")):
             raise ValueError("Remove symbolic links from the pack before writing to it.")
         if action == "add":
             return add_song(pack, songs, data, progress=progress)
         if action == "commit-draft":
             return commit_draft(pack, songs, data, progress=progress)
+        if action == "commit-editor-chart":
+            return commit_editor_chart(pack, songs, data, progress=progress)
         if action == "batch-all":
             return batch_all(pack, songs, data, progress=progress)
         if action == "save-song-chart":
             save_song_chart(pack, catalog, data, progress=progress)
+            return {"path": str(pack), "name": pack.name, "songs": songs}
+        if action == "save-editor-chart":
+            save_editor_chart(pack, catalog, data, progress=progress)
             return {"path": str(pack), "name": pack.name, "songs": songs}
         if action == "shift-lyrics":
             return shift_song_timing(pack, catalog, data, progress=progress)
@@ -884,10 +1324,11 @@ def dispatch(action, data, *, session=None, progress=None):
     raise ValueError("Unknown operation.")
 
 
-def play_song(pack, song_id, path, session):
+def play_song(pack, song_id, path, session, *, start_ms: int = 0):
     duration = round(1000 * core.probe_duration(path))
     if duration <= 0:
         raise core.BuildError("The song contains no audio.")
+    start_ms = max(0, min(int(start_ms), max(0, duration - 50)))
     video = pack / "Songs/videos" / f"{song_id}.bk2"
     if not video.resolve().is_relative_to(pack):
         raise ValueError("The video must be inside this pack.")
@@ -896,12 +1337,16 @@ def play_song(pack, song_id, path, session):
     except (OSError, ValueError, core.BuildError):
         result = {"notes": [], "status": "Chart unavailable. Playing audio only."}
     result["duration"] = duration
-    preview.play(path)
+    result["start_ms"] = start_ms
+    if start_ms or session is not None:
+        preview.play(path, start_ms=start_ms, session=session)
+    else:
+        preview.play(path)
     if session and video.is_file() and "status" not in result:
         try:
             frames = session / "frames"
-            frames.mkdir()
-            result["frames"] = preview.frames(video, frames, duration)
+            frames.mkdir(exist_ok=True)
+            result["frames"] = preview.frames(video, frames, duration, start_ms=start_ms)
         except (OSError, core.BuildError, subprocess.SubprocessError):
             result["status"] = "Video unavailable. Showing the chart over black."
     if result["notes"] and not any(n["text"].strip(" ♪") for n in result["notes"]):
@@ -928,8 +1373,13 @@ def desktop(action, data, *, session=None, progress=None):
         if not webbrowser.open(f"https://unison.betterlyrics.org/{kind}/{key}"):
             raise ValueError("Could not open the link in your browser.")
         return {}
-    if action == "play":
-        return dispatch(action, data, session=session, progress=progress)
+    if action in ("play", "play-draft", "load-editor", "editor-to-text", "text-to-editor", "covers"):
+        res = dispatch(action, data, session=session, progress=progress)
+        if action == "covers":
+            for song_entry in res["songs"]:
+                video = Path(res["path"]) / "Songs/videos" / (song_entry["id"] + ".bk2")
+                song_entry["video"] = video.is_file()
+        return res
     if action in ("create", "pack"):
         if not data["location"].strip():
             raise ValueError("Choose a pack folder.")
@@ -944,16 +1394,17 @@ def desktop(action, data, *, session=None, progress=None):
             raise ValueError("Choose a library folder.")
         return dispatch("library", {"path": data["location"]})
     if action in ("browse", "browse-open"):
-        return dispatch(action, {"path": data["path"] or Path.home(), "kind": data["kind"]})
+        return dispatch(action, {"path": data["path"] or Path.home(), "kind": data["kind"],
+                                 "show_all": bool(data.get("show_all", False))})
     if action == "batch":
         song = {"pack": data["pack"], "chart": data["chart"]}
         if not data["videos"]:
             song["video"] = ""
-    elif action in ("add", "commit-draft"):
+    elif action in ("add", "commit-draft", "commit-editor-chart"):
         song = dict(data, **{"preview-start": data.get("start", ""),
                              "no-bonus-notes": not data.get("bonus", True),
                              "no_lyrics": bool(data.get("no_lyrics", False))})
-    if action in ("add", "batch", "commit-draft"):
+    if action in ("add", "batch", "commit-draft", "commit-editor-chart"):
         dispatch(action, song, progress=progress)
         if action == "batch":
             return {}
@@ -963,15 +1414,18 @@ def desktop(action, data, *, session=None, progress=None):
         for song_entry in pack["songs"]:
             video = Path(pack["path"]) / "Songs/videos" / (song_entry["id"] + ".bk2")
             song_entry["video"] = video.is_file()
+        stage_pack_covers(Path(pack["path"]), pack["songs"], session)
         pack["issues"] = outcome["issues"]
         pack["batch"] = outcome["batch"]
         return pack
-    if action in ("pack", "create", "add", "commit-draft", "refresh", "edit", "delete",
-                  "save-song-chart", "reencode-video"):
-        pack = dispatch("pack" if action in ("add", "commit-draft", "refresh") else action, data, progress=progress)
+    if action in ("pack", "create", "add", "commit-draft", "commit-editor-chart", "refresh", "edit", "delete",
+                  "save-song-chart", "save-editor-chart", "reencode-video"):
+        pack = dispatch("pack" if action in ("add", "commit-draft", "commit-editor-chart", "refresh") else action,
+                        data, progress=progress)
         for song_entry in pack["songs"]:
             video = Path(pack["path"]) / "Songs/videos" / (song_entry["id"] + ".bk2")
             song_entry["video"] = video.is_file()
+        stage_pack_covers(Path(pack["path"]), pack["songs"], session)
         return pack
     if action == "inspect":
         return dispatch("inspect", {"chart": data["chart"]})
@@ -982,7 +1436,18 @@ def desktop(action, data, *, session=None, progress=None):
         return dict(result["song"], chart=result["chart"])
     if action in ("autochart", "rescan-both", "rescan-vocals", "resync-lyrics"):
         result = dispatch(action, data, progress=progress)
+        audio_path = (Path(data["audio"]).expanduser().resolve() if action == "autochart"
+                      else Path(data["pack"]).expanduser().resolve() / "Songs/audio" / f"{data['id']}.ogg")
+        duration_ms = round(1000 * core.probe_duration(audio_path)) if audio_path.is_file() else 0
+        parsed_ed = preview.describe_editor_ultrastar(result["chart"], duration_ms)
+        wf_len = preview.waveform(audio_path, duration_ms, session / "waveform.bin") if (session and audio_path.is_file()) else 0
         return {"lines": result["chart"].splitlines(),
+                "editor_notes": parsed_ed["notes"],
+                "breaks": parsed_ed["breaks"],
+                "bpm": parsed_ed["bpm"],
+                "duration": duration_ms,
+                "no_lyrics": bool(result.get("no_lyrics", parsed_ed["no_lyrics"])),
+                "waveform_len": wf_len,
                 "credit": result.get("credit", {}),
                 "provider": result.get("provider", ""),
                 "sync": result.get("sync", ""),

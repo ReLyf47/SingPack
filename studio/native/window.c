@@ -25,7 +25,7 @@ static void configure(void *data, struct xdg_toplevel *t, int32_t w, int32_t h, 
         if (*state == XDG_TOPLEVEL_STATE_MAXIMIZED) maximized = true;
     }
     // A zero-sized restore leaves sizing to the client.
-    if (was_maximized && !maximized && !w && !h) { w = 1060; h = 740; }
+    if (was_maximized && !maximized && !w && !h) { w = 1180; h = 760; }
     top->configure(data, t, w, h, states);
 }
 

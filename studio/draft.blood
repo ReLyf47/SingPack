@@ -38,13 +38,19 @@ fn draft(s: State, mut v: ui.View<Msg>) {
     }
 
     v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-        btn(mut v, "retry", if s.editing_draft { "Back to edit" } else { "Back to setup" }, .Retry, false)
+        if s.screen == "Chart editor" {
+            btn(mut v, "back-visual", "Apply to Visual Piano Roll", .EdToggleRaw, true)
+        } else {
+            btn(mut v, "retry", if s.editing_draft { "Back to edit" } else { "Back to setup" }, .Retry, false)
+        }
         if f.reference != "" { btn(mut v, "compare", "Compare notes", .Do("compare"), false) }
         v.space()
-        if s.editing_draft {
-            btn(mut v, "commit", "Save chart to pack", .Do("save-song-chart"), true)
-        } else {
-            btn(mut v, "commit", "Add song to pack", .Do("commit-draft"), true)
+        if s.screen != "Chart editor" {
+            if s.editing_draft {
+                btn(mut v, "commit", "Save chart to pack", .Do("save-song-chart"), true)
+            } else {
+                btn(mut v, "commit", "Add song to pack", .Do("commit-draft"), true)
+            }
         }
     }
     file(mut v, "reference", "Reference chart (.txt, optional)", f.reference)

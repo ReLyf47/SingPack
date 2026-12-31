@@ -6,7 +6,9 @@ from PyInstaller.utils.hooks import collect_dynamic_libs
 root = Path(SPECPATH).parent
 tools = root / "build/tools/linux"
 site = Path(sysconfig.get_path("purelib"))
-assets = [(str(root / "LICENSE"), "."), (str(root / "LEGAL.md"), ".")]
+assets = [(str(root / "LICENSE"), ".")]
+if (root / "LEGAL.md").is_file():
+    assets.append((str(root / "LEGAL.md"), "."))
 for doc in ("TOOLING", "USAGE", "PACKAGING", "DESKTOP"):
     assets.append((str(root / "docs" / (doc + ".md")), "docs"))
 for name, path in (("python", Path(sysconfig.get_path("stdlib")) / "LICENSE.txt"),
@@ -17,7 +19,7 @@ for name, path in (("python", Path(sysconfig.get_path("stdlib")) / "LICENSE.txt"
 
 analysis = Analysis([str(root / "studio.py")], datas=assets, binaries=collect_dynamic_libs("sherpa_onnx"),
                     hookspath=[SPECPATH])
-executables = {"singpack-ui", "ffmpeg", "ffprobe", "pkgtool/PkgTool.Core"}
+executables = {"singpack-ui", "ffmpeg", "ffprobe", "xmp-decode", "pkgtool/PkgTool.Core"}
 for name in executables | {"libwgpu_native.so", "models/tiny-tokens.txt", "models/tiny-encoder.int8.onnx",
                             "models/tiny-decoder.int8.onnx", "models/vocals.fp16.onnx",
                             "models/accompaniment.fp16.onnx"}:

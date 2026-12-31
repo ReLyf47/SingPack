@@ -15,7 +15,7 @@ extern service WindowControls {
 @derive(std.Json) struct Song {
     id: str, title: str, artist: str, genre: str = "", difficulty: str = ""
     theme: str = "", gender: str = "", year: i64 = 0, timeless: str = ""
-    coopfriendly: str = "", video: bool = false
+    coopfriendly: str = "", video: bool = false, cover_rev: u64 = 0
 }
 @derive(std.Json) struct Entry { name: str, path: str, folder: bool }
 @derive(std.Json) struct Recording {
@@ -24,6 +24,14 @@ extern service WindowControls {
 @derive(std.Json) struct Credit { song: str = "", curator: str = "", name: str = "" }
 @derive(std.Json) struct Note {
     start: u64, end: u64, lyric_end: u64, pitch: i64, text: str, player: u64, line: u64, bonus: bool
+}
+@derive(std.Json) struct EditNote {
+    start: u64 = 0, end: u64 = 250, pitch: i64 = 60, text: str = ""
+    new_word: bool = true, player: u64 = 1, kind: str = ":"
+}
+struct EditorSnapshot {
+    notes: Vec<EditNote>
+    breaks: Vec<u64>
 }
 @derive(std.Json) struct Progress {
     value: f32 = 0.0, indeterminate: bool = true, stage: str = "", detail: str = ""
@@ -39,7 +47,9 @@ extern service WindowControls {
     romanize: bool = false, extra_sources: bool = true, credit: Credit = Credit {}
     year: str = "", timeless: bool = false, remove_video: bool = false, auto_cover: bool = false
     videos: bool = true, isolate: bool = true, lyrics: str = "", text: str = "", reference: str = ""
-    offset_ms: i64 = 0
+    offset_ms: i64 = 0, show_all: bool = false
+    mode: str = "", start_ms: u64 = 0, bpm: u64 = 120, duration: u64 = 0
+    editor_notes: Vec<EditNote> = [], breaks: Vec<u64> = []
 }
 @derive(std.Json) struct Request { seq: u64, action: str, form: Form }
 @derive(std.Json) struct Reply {
@@ -53,6 +63,8 @@ extern service WindowControls {
     audio: str = "", cover: str = "", video: str = "", chart: str = ""
     lines: Vec<str> = [], charts: Vec<str> = [], skipped: Vec<str> = []
     summary: str = "", warnings: Vec<str> = [], issues: Vec<str> = [], duration: u64 = 0
+    editor_notes: Vec<EditNote> = [], breaks: Vec<u64> = [], bpm: u64 = 120
+    no_lyrics: bool = false, has_video: bool = false, waveform_len: u64 = 0, start_ms: u64 = 0
 }
 
 enum Msg {
@@ -61,6 +73,14 @@ enum Msg {
     Up, Home, Select, Cancel, Page(u64), Play(u64), Tick(u64), Poll, Retry
     Line(u64, str), Insert(u64), Remove(u64), Manage(u64, str), EditTab(str), LocalAudio(u64), CopyLink(u64), Download(u64)
     ShiftLyrics(i64), ResetLyrics
+    WizardStep(u64), OpenEditor(str, i64), PreviewSeek(u64), DraftPlayToggle, FinetuneYes, FinetuneNo
+    EdInput(ui.InputEvent), EdMiniInput(ui.InputEvent), EdScrollInput(ui.InputEvent)
+    EdPlayToggle, EdPlayPhrase, EdSeek(u64), EdTool(str), EdSnap(u64), EdPlayer(u64)
+    EdZoom(f32), EdPitchScroll(i64), EdToggleFollow, EdToggleRaw, EdBpmDelta(i64)
+    EdUndo, EdRedo, EdSelText(str), EdSelNext, EdSelPrev, EdSelNewWord, EdSelHold
+    EdSelKind(str), EdSelPlayer(u64), EdSelPitch(i64), EdSelNudge(i64)
+    EdAddNote, EdSplitNote, EdDupNote, EdDeleteSel, EdToggleBreak, EdShiftAll(i64)
+    EdSave, EdBack
 }
 
 @derive(Copy) enum WindowAction { Minimize, Maximize, Drag, Close }
@@ -71,6 +91,7 @@ struct State {
     busy: str = "", seq: u64 = 0, status: str = "", error: str = ""
     prog: Progress = Progress {}, poll_tick: u64 = 0
     lyric_source: str = "", show_settings: bool = false, chart_ready: bool = false
+    wizard_step: u64 = 1u64
     name: str = "", songs: Vec<Song> = [], search: str = "", title: str = ""
     results: Vec<Recording> = [], download_status: str = ""
     edit_tab: str = "details", editing_draft: bool = false, has_video: bool = false
@@ -78,9 +99,73 @@ struct State {
     lines: Vec<str> = [], charts: Vec<str> = [], skipped: Vec<str> = []
     issues: Vec<str> = [], warnings: Vec<str> = [], summary: str = "", output: str = ""
     host: u64, image: ui.ImageId = ui.ImageId.none(), frame: u64 = 0, frames: u64 = 0
-    started: u64 = 0, duration: u64 = 0, elapsed: u64 = 0, notes: Vec<Note> = []
+    cover_ids: Map<str, ui.ImageId> = Map.new()
+    cover_revs: Map<str, u64> = Map.new()
+    started: u64 = 0, play_start: u64 = 0, duration: u64 = 0, elapsed: u64 = 0, notes: Vec<Note> = []
     playing: bool = false, batch: u64 = 0
     lyric_offset: i64 = 0, pending_status: str = ""
+    // Drag-and-drop Chart Editor state
+    ed_mode: str = "pack", ed_return: str = "Songs"
+    ed_notes: Vec<EditNote> = [], ed_breaks: Vec<u64> = []
+    ed_undo: Vec<EditorSnapshot> = [], ed_redo: Vec<EditorSnapshot> = []
+    ed_waveform: Vec<u8> = []
+    ed_sel: i64 = -1i64, ed_sel_break: i64 = -1i64
+    ed_bpm: u64 = 120u64, ed_snap: u64 = 1u64, ed_tool: str = "select", ed_player: u64 = 1u64
+    ed_scroll_ms: f32 = 0.0, ed_px_per_sec: f32 = 140.0, ed_top_pitch: i64 = 74i64
+    ed_follow: bool = true, ed_show_raw: bool = false
+    ed_drag_mode: str = "", ed_drag_idx: i64 = -1i64
+    ed_drag_ox: f32 = 0.0, ed_drag_oy: f32 = 0.0
+    ed_drag_orig_start: u64 = 0u64, ed_drag_orig_end: u64 = 0u64, ed_drag_orig_pitch: i64 = 60i64
+    ed_drag_orig_scroll: f32 = 0.0, ed_drag_moved: bool = false
+    ed_draw_start: u64 = 0u64, ed_draw_end: u64 = 0u64, ed_draw_pitch: i64 = 60i64
+    ed_hover_ms: u64 = 0u64, ed_hover_pitch: i64 = 60i64, ed_hover_on: bool = false
+    ed_was_playing: bool = false
+}
+
+fn release_all_covers(mut s: State) needs { ui.WindowHost } {
+    s.cover_ids.for_each { _k, img =>
+        if !img.is_none() { let _ = ui.WindowHost.release_image(s.host, img.raw.to_u64()) }
+    }
+    s.cover_ids.clear()
+    s.cover_revs.clear()
+}
+
+fn load_cover_for_song(mut s: State, song: Song) needs { std.sys.Fs, ui.WindowHost } {
+    if song.cover_rev == 0u64 { return }
+    let cur_rev = s.cover_revs.lookup(song.id) ?? 0u64
+    if cur_rev == song.cover_rev { return }
+    let bytes: Vec<u8> = std.sys.Fs.read("covers/${song.id}.rgba") ?? []
+    if bytes.len() == 160u64 * 160u64 * 4u64 {
+        let prev = s.cover_ids.lookup(song.id) ?? ui.ImageId.none()
+        let id = ui.WindowHost.image(s.host, prev.raw.to_u64(), bytes.view_of(), 160u64, 160u64)
+        if id != 0u64 {
+            s.cover_ids.insert(song.id.clone(), ui.ImageId { raw: id.to_u32() })
+            s.cover_revs.insert(song.id.clone(), song.cover_rev)
+        }
+    }
+}
+
+fn sync_covers(mut s: State) needs { std.sys.Fs, ui.WindowHost } {
+    if s.cover_ids.len() > 240u64 {
+        release_all_covers(mut s)
+    }
+    let matches: Vec<u64> = []
+    for i in 0..s.songs.len() {
+        let song = s.songs[i]
+        if s.search.is_empty() || std.text.lower("${song.artist} ${song.title} ${song.id}").contains(s.search) {
+            matches.push(i)
+        }
+    }
+    let first = s.page * 24u64
+    let end = std.num.min(first + 24u64, matches.len())
+    for n in first..end {
+        load_cover_for_song(mut s, s.songs[matches[n]])
+    }
+}
+
+fn load_waveform(mut s: State) needs { std.sys.Fs } {
+    let raw: Vec<u8> = std.sys.Fs.read("waveform.bin") ?? []
+    s.ed_waveform = move raw
 }
 
 fn edit(mut s: State, key: str, move value: str) {
@@ -91,6 +176,7 @@ fn edit(mut s: State, key: str, move value: str) {
         "chart" => { s.form.chart = move value; s.chart_ready = false; s.warnings.clear() }
         "add_mode" => {
             s.form.add_mode = move value
+            s.wizard_step = 1u64
             s.error = ""
             s.status = ""
             s.results.clear()
@@ -140,19 +226,21 @@ fn edit(mut s: State, key: str, move value: str) {
 
 fn initial_stage(s: State, action: str) -> str {
     match action {
-        "add" | "commit-draft" => if s.form.video.is_empty() { "Converting song…" } else { "Converting audio & Bink 2 video…" }
+        "add" | "commit-draft" | "commit-editor-chart" => if s.form.video.is_empty() { "Converting song…" } else { "Converting audio & Bink 2 video…" }
         "edit" => if s.form.video.is_empty() { "Saving changes…" } else { "Converting video & saving changes…" }
         "delete" => "Deleting song…"
         "batch-all" => "Importing library…"
-        "play" => "Preparing song preview…"
+        "play" | "play-draft" => "Starting playback…"
+        "load-editor" => "Loading chart & audio waveform…"
+        "editor-to-text" | "text-to-editor" => "Syncing chart…"
         "search" => "Searching recordings…"
         "download" => "Downloading recording…"
         "lyrics" | "song-lyrics" => "Searching 17 free online lyrics providers…"
-        "autochart" => "Separating vocals & fetching online lyrics…"
+        "autochart" => "Separating vocals & syncing lyrics…"
         "rescan-both" => "Rescanning vocals & fetching synced lyrics…"
         "rescan-vocals" => "Rescanning vocals from packaged audio…"
         "resync-lyrics" => "Fetching synced lyrics & realigning chart…"
-        "save-song-chart" => "Updating song chart & Project.gp4…"
+        "save-song-chart" | "save-editor-chart" => "Saving song chart & Project.gp4…"
         "shift-lyrics" => "Saving lyrics timing & Project.gp4…"
         "reencode-video" => "Re-encoding Bink 2 video (safe single-pass)…"
         "build" => "Building & validating PS4 package…"
@@ -171,9 +259,30 @@ fn send(mut s: State, action: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Stdio
     let req = Request { seq: s.seq, action: action.clone(), form: s.form.clone() }
     req.form.online = true
     req.form.extra_sources = true
-    if action == "save-chart" || action == "compare" || action == "commit-draft" || action == "save-song-chart" {
+    req.form.editor_notes.clear()
+    req.form.breaks.clear()
+    if action == "save-chart" || action == "compare" || action == "commit-draft" || action == "save-song-chart" || action == "text-to-editor" {
         req.form.text = std.text.join(s.lines, "\n")
         req.form.text.push("\n")
+        req.form.duration = s.duration
+    }
+    if action == "save-editor-chart" || action == "commit-editor-chart" || action == "editor-to-text" {
+        req.form.editor_notes = s.ed_notes.clone()
+        req.form.breaks = s.ed_breaks.clone()
+        req.form.bpm = s.ed_bpm
+        req.form.duration = s.duration
+    }
+    if action == "play-draft" {
+        if s.screen == "Draft preview" {
+            req.form.editor_notes = s.ed_notes.clone()
+            req.form.breaks = s.ed_breaks.clone()
+        }
+    }
+    if action == "load-editor" {
+        if s.form.mode == "draft" && !s.lines.is_empty() {
+            req.form.text = std.text.join(s.lines, "\n")
+            req.form.text.push("\n")
+        }
     }
     if action == "batch-all" {
         req.form.charts = s.charts.clone()
@@ -182,7 +291,8 @@ fn send(mut s: State, action: str, mut cmds: ui.Cmds<Msg>) needs { std.sys.Stdio
     wire.push("\n")
     try {
         std.sys.Stdio.write_out(wire)?
-        cmds.after(std.time.millis(if action == "play" { 15 } else { 50 }), .Poll)
+        let fast = action == "play" || action == "play-draft" || action == "stop" || action == "covers"
+        cmds.after(std.time.millis(if fast { 15 } else { 50 }), .Poll)
     } catch {
         _ => { s.busy = ""; s.error = "Cannot contact the conversion worker." }
     }
@@ -194,7 +304,7 @@ fn format_lyric_source(provider: str, sync: str) -> str {
     else { "${provider} · ${sync}-synced" }
 }
 
-fn receive(mut s: State, move r: Reply, mut cmds: ui.Cmds<Msg>) needs { std.sys.Stdio } {
+fn receive(mut s: State, move r: Reply, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
     let op = s.busy.clone()
     s.busy = ""
     if op == "batch" {
@@ -211,7 +321,10 @@ fn receive(mut s: State, move r: Reply, mut cmds: ui.Cmds<Msg>) needs { std.sys.
     if !r.error.is_empty() { s.error = move r.error; return }
     s.status = move r.status
     match op {
-        "create" | "pack" | "add" | "commit-draft" | "refresh" | "edit" | "delete" | "batch-all" | "save-song-chart" => {
+        "create" | "pack" | "add" | "commit-draft" | "commit-editor-chart" | "refresh" | "edit" | "delete" | "batch-all" | "save-song-chart" | "save-editor-chart" => {
+            if (op == "create" || op == "pack") && s.form.pack != r.path {
+                release_all_covers(mut s)
+            }
             s.form.pack = move r.path
             s.name = move r.name
             s.songs = move r.songs
@@ -219,13 +332,16 @@ fn receive(mut s: State, move r: Reply, mut cmds: ui.Cmds<Msg>) needs { std.sys.
             s.search = ""
             s.screen = "Songs"
             s.editing_draft = false
+            s.wizard_step = 1u64
+            s.ed_show_raw = false
+            sync_covers(mut s)
             if op == "create" || op == "pack" { s.config.recent = move r.recent }
-            if op == "add" || op == "commit-draft" {
+            if op == "add" || op == "commit-draft" || op == "commit-editor-chart" {
                 s.status = "Song added to pack. Project.gp4 updated."
                 s.chart_ready = false
             }
             if op == "edit" { s.status = "Changes saved. Project.gp4 updated." }
-            if op == "save-song-chart" { s.status = "Chart updated. Project.gp4 updated." }
+            if op == "save-song-chart" || op == "save-editor-chart" { s.status = "Chart updated. Project.gp4 updated." }
             if op == "delete" { s.status = "Song deleted. Project.gp4 updated." }
             if op == "batch-all" {
                 s.issues = move r.issues
@@ -237,6 +353,10 @@ fn receive(mut s: State, move r: Reply, mut cmds: ui.Cmds<Msg>) needs { std.sys.
                 s.screen = "Import results"
                 s.status = "${s.batch - s.issues.len()} imported · ${s.issues.len()} failed · ${s.skipped.len()} folders skipped"
             }
+        }
+        "covers" => {
+            s.songs = move r.songs
+            sync_covers(mut s)
         }
         "clear" => s.config.recent.clear()
         "search" => {
@@ -259,6 +379,7 @@ fn receive(mut s: State, move r: Reply, mut cmds: ui.Cmds<Msg>) needs { std.sys.
             s.download_status = move s.status
             s.status = ""
             s.form.add_mode = "new"
+            s.wizard_step = 2u64
             s.screen = "Add song"
             if s.config.autochart { send(mut s, "autochart", mut cmds) }
         }
@@ -278,6 +399,8 @@ fn receive(mut s: State, move r: Reply, mut cmds: ui.Cmds<Msg>) needs { std.sys.
         "inspect" | "save-chart" => {
             if op == "save-chart" { s.form.chart = move r.chart; s.status = "Draft saved beside the audio." }
             s.title = "${r.artist}   /   ${r.title}"
+            s.form.title = move r.title
+            s.form.artist = move r.artist
             s.form.id = move r.id
             s.form.audio = move r.audio
             s.form.cover = move r.cover
@@ -300,9 +423,89 @@ fn receive(mut s: State, move r: Reply, mut cmds: ui.Cmds<Msg>) needs { std.sys.
                 s.lyric_source = move src_label
             }
             s.lines = move r.lines
+            s.ed_notes = move r.editor_notes
+            s.ed_breaks = move r.breaks
+            s.ed_bpm = if r.bpm >= 40u64 && r.bpm <= 240u64 { r.bpm } else { 120u64 }
+            s.duration = r.duration
+            s.form.no_lyrics = r.no_lyrics
+            s.ed_undo.clear()
+            s.ed_redo.clear()
+            s.ed_sel = if s.ed_notes.is_empty() { -1i64 } else { 0i64 }
+            s.ed_sel_break = -1i64
+            s.ed_scroll_ms = 0.0
+            s.ed_drag_mode = ""
+            ed_center_pitch(mut s)
+            load_waveform(mut s)
             s.page = 0
+            s.lyric_offset = 0
+            s.elapsed = 0
+            s.play_start = 0
+            s.frame = 0
+            s.frames = 0
+            s.playing = false
             s.editing_draft = op != "autochart"
-            s.screen = "Lyrics & timing draft"
+            s.ed_mode = if s.editing_draft { "pack" } else { "draft" }
+            s.wizard_step = 3u64
+            let track_label = if s.form.artist.is_empty() && s.form.title.is_empty() {
+                "Auto chart preview"
+            } else {
+                "${s.form.artist}   /   ${s.form.title}"
+            }
+            s.title = move track_label
+            s.pending_status = s.status.clone()
+            s.screen = "Draft preview"
+            // Start live preview playback automatically on entering Step 3!
+            s.form.start_ms = 0u64
+            if s.editing_draft {
+                send(mut s, "play", mut cmds)
+            } else {
+                send(mut s, "play-draft", mut cmds)
+            }
+        }
+        "load-editor" => {
+            s.ed_notes = move r.editor_notes
+            s.ed_breaks = move r.breaks
+            s.ed_bpm = if r.bpm >= 40u64 && r.bpm <= 240u64 { r.bpm } else { 120u64 }
+            s.duration = r.duration
+            s.has_video = r.has_video
+            s.form.no_lyrics = r.no_lyrics
+            if !r.title.is_empty() { s.form.title = move r.title }
+            if !r.artist.is_empty() { s.form.artist = move r.artist }
+            if !r.id.is_empty() && s.form.id.is_empty() { s.form.id = move r.id }
+            if !r.audio.is_empty() { s.form.audio = move r.audio }
+            s.title = "${s.form.artist}   /   ${s.form.title}"
+            s.ed_undo.clear()
+            s.ed_redo.clear()
+            s.ed_sel = if s.ed_notes.is_empty() { -1i64 } else { 0i64 }
+            s.ed_sel_break = -1i64
+            s.ed_scroll_ms = 0.0
+            s.ed_px_per_sec = 140.0
+            s.ed_drag_mode = ""
+            s.ed_show_raw = false
+            s.ed_follow = true
+            s.elapsed = 0
+            s.play_start = 0
+            s.frame = 0
+            s.frames = 0
+            s.playing = false
+            ed_center_pitch(mut s)
+            load_waveform(mut s)
+            s.screen = "Chart editor"
+        }
+        "editor-to-text" => {
+            s.lines = move r.lines
+            s.page = 0
+            s.ed_show_raw = true
+        }
+        "text-to-editor" => {
+            ed_push_undo(mut s)
+            s.ed_notes = move r.editor_notes
+            s.ed_breaks = move r.breaks
+            s.ed_bpm = if r.bpm >= 40u64 && r.bpm <= 240u64 { r.bpm } else { s.ed_bpm }
+            s.form.no_lyrics = r.no_lyrics
+            s.ed_sel = if s.ed_notes.is_empty() { -1i64 } else { 0i64 }
+            s.ed_sel_break = -1i64
+            s.ed_show_raw = false
         }
         "library" => { s.charts = move r.charts; s.skipped = move r.skipped; s.screen = "Review library" }
         "check" => {
@@ -312,12 +515,19 @@ fn receive(mut s: State, move r: Reply, mut cmds: ui.Cmds<Msg>) needs { std.sys.
             s.summary = move r.summary
         }
         "build" => { s.output = move r.path; s.screen = "Package ready" }
-        "play" => {
-            s.screen = "Song preview"
+        "play" | "play-draft" => {
+            let in_editor = s.screen == "Chart editor"
+            let in_draft = s.screen == "Draft preview"
+            if !in_editor && !in_draft {
+                s.screen = "Song preview"
+            }
             s.started = std.perf.now_ns()
-            s.elapsed = 0
-            s.duration = r.duration
-            s.notes = move r.notes
+            s.play_start = r.start_ms
+            s.elapsed = r.start_ms
+            if r.duration > 0u64 { s.duration = r.duration }
+            if !in_editor && !in_draft {
+                s.notes = move r.notes
+            }
             s.frames = r.frames
             s.frame = 0
             s.playing = true
@@ -335,12 +545,15 @@ fn receive(mut s: State, move r: Reply, mut cmds: ui.Cmds<Msg>) needs { std.sys.
             s.playing = false
             s.frame = 0
             s.elapsed = 0
+            s.play_start = 0
         }
         "reencode-video" => {
             s.songs = move r.songs
+            sync_covers(mut s)
             s.has_video = true
             s.form.video = ""
             s.pending_status = s.status.clone()
+            s.form.start_ms = 0u64
             send(mut s, "play", mut cmds)
         }
         "stop" => s.playing = false
@@ -360,9 +573,12 @@ fn navigate(mut s: State, move page: str) {
     s.chart_ready = false
     s.show_settings = false
     s.editing_draft = false
+    s.wizard_step = 1u64
     s.edit_tab = "details"
     s.lyric_offset = 0
     s.pending_status = ""
+    s.ed_show_raw = false
+    s.ed_drag_mode = ""
     let mode = if page == "Download" { "download" } else { "new" }
     s.form = Form { pack: s.form.pack.clone(), videos: s.config.bink, online: true,
                     add_mode: mode, romanize: s.form.romanize, extra_sources: true }
@@ -382,18 +598,25 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .Go(page) => {
             if s.playing { send(mut s, "stop", mut cmds) }
-            if page == "Songs" && (s.screen == "Song preview" || s.screen == "Edit song" || s.screen == "Delete song" || (s.screen == "Lyrics & timing draft" && s.editing_draft)) {
+            if page == "Songs" && (s.screen == "Song preview" || s.screen == "Draft preview" || s.screen == "Chart editor" || s.screen == "Edit song" || s.screen == "Delete song" || (s.screen == "Lyrics & timing draft" && s.editing_draft)) {
                 s.screen = "Songs"
                 s.editing_draft = false
+                s.ed_show_raw = false
+                s.ed_drag_mode = ""
                 s.picking = ""
                 s.lyric_offset = 0
                 s.pending_status = ""
                 s.form.video = ""
                 s.status = ""
                 s.error = ""
-            } else { navigate(mut s, move page) }
+                sync_covers(mut s)
+            } else {
+                navigate(mut s, move page)
+                if s.screen == "Songs" { sync_covers(mut s) }
+            }
         }
         .Retry => {
+            if s.playing { send(mut s, "stop", mut cmds) }
             if s.form.lyrics.is_empty() { s.form.credit = Credit {}; s.lyric_source = "" }
             if s.editing_draft {
                 s.editing_draft = false
@@ -401,17 +624,132 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 s.screen = "Edit song"
             } else {
                 s.form.add_mode = "new"
+                s.wizard_step = 2u64
                 s.screen = "Add song"
             }
             s.status = ""
             s.page = 0
         }
+        .WizardStep(step) => {
+            if step == 2u64 && s.form.audio.is_empty() {
+                s.error = "Choose a local audio file before continuing."
+            } else {
+                s.error = ""
+                s.status = ""
+                s.wizard_step = step
+                s.screen = "Add song"
+                s.form.add_mode = "new"
+            }
+        }
+        .OpenEditor(mode, idx) => {
+            if s.playing { send(mut s, "stop", mut cmds) }
+            s.error = ""
+            s.status = ""
+            if mode == "pack" {
+                let song_idx = if idx >= 0i64 && idx.to_u64() < s.songs.len() { idx.to_u64() } else { 0u64 }
+                if idx >= 0i64 && song_idx < s.songs.len() {
+                    let song = s.songs[song_idx]
+                    s.form.id = song.id.clone()
+                    s.form.title = song.title.clone()
+                    s.form.artist = song.artist.clone()
+                    s.form.coop = !song.coopfriendly.is_empty()
+                    s.has_video = song.video
+                    s.ed_return = "Songs"
+                } else {
+                    s.ed_return = if s.screen == "Edit song" { "Edit song" } else { "Songs" }
+                }
+                s.ed_mode = "pack"
+                s.editing_draft = true
+                s.form.mode = "pack"
+                send(mut s, "load-editor", mut cmds)
+            } else if mode == "import" {
+                s.ed_mode = "import"
+                s.editing_draft = false
+                s.ed_return = "Add song"
+                s.form.mode = "import"
+                send(mut s, "load-editor", mut cmds)
+            } else if mode == "blank" {
+                if s.form.audio.is_empty() {
+                    s.error = "Choose a local audio file first."
+                    return move cmds
+                }
+                s.lines.clear()
+                s.ed_mode = "draft"
+                s.editing_draft = false
+                s.ed_return = "Add song"
+                s.form.mode = "draft"
+                send(mut s, "load-editor", mut cmds)
+            } else {
+                s.ed_mode = if s.editing_draft { "pack" } else { "draft" }
+                s.ed_return = "Draft preview"
+                s.screen = "Chart editor"
+            }
+        }
+        .FinetuneYes => {
+            if s.playing { send(mut s, "stop", mut cmds) }
+            // Bake any live preview timing nudge directly into the editor notes before opening.
+            if s.lyric_offset != 0i64 {
+                ed_apply_offset_in_place(mut s, s.lyric_offset)
+                s.lyric_offset = 0i64
+            }
+            s.ed_return = "Draft preview"
+            s.ed_show_raw = false
+            s.ed_drag_mode = ""
+            s.ed_scroll_ms = 0.0
+            s.elapsed = 0
+            s.play_start = 0
+            s.frame = 0
+            s.error = ""
+            s.status = "Drag notes to move, drag edges to resize, double-click to add or edit lyrics."
+            s.screen = "Chart editor"
+        }
+        .FinetuneNo => {
+            if s.playing { send(mut s, "stop", mut cmds) }
+            if s.lyric_offset != 0i64 {
+                ed_apply_offset_in_place(mut s, s.lyric_offset)
+                s.lyric_offset = 0i64
+            }
+            if s.editing_draft || s.ed_mode == "pack" {
+                send(mut s, "save-editor-chart", mut cmds)
+            } else {
+                send(mut s, "commit-editor-chart", mut cmds)
+            }
+        }
+        .DraftPlayToggle => {
+            if s.playing {
+                send(mut s, "stop", mut cmds)
+            } else {
+                let start_at = if s.elapsed + 250u64 >= s.duration { 0u64 } else { s.elapsed }
+                s.form.start_ms = start_at
+                if s.editing_draft { send(mut s, "play", mut cmds) }
+                else { send(mut s, "play-draft", mut cmds) }
+            }
+        }
+        .PreviewSeek(ms) => {
+            let clamped = if s.duration > 100u64 { std.num.min(ms, s.duration - 100u64) } else { 0u64 }
+            s.elapsed = clamped
+            s.play_start = clamped
+            s.form.start_ms = clamped
+            if s.screen == "Draft preview" {
+                if s.editing_draft { send(mut s, "play", mut cmds) }
+                else { send(mut s, "play-draft", mut cmds) }
+            } else if s.screen == "Song preview" {
+                send(mut s, "play", mut cmds)
+            }
+        }
         .Recent(i) => { s.form.location = s.config.recent[i].clone(); send(mut s, "pack", mut cmds) }
-        .Edit(key, val) => edit(mut s, key, move val)
+        .Edit(key, val) => {
+            let is_search = key == "search"
+            edit(mut s, key, move val)
+            if is_search && s.screen == "Songs" { sync_covers(mut s) }
+        }
         .Line(i, val) => { if i < s.lines.len() { s.status = ""; s.lines[i] = move val } }
         .Insert(i) => { s.status = ""; s.lines.insert(i+1, "") ?? (); s.page = (i+1) / 20 }
         .Remove(i) => { s.status = ""; let _ = s.lines.remove(i) ?? "" }
-        .Page(n) => s.page = n
+        .Page(n) => {
+            s.page = n
+            if s.screen == "Songs" { sync_covers(mut s) }
+        }
         .Toggle(key) => {
             match key {
                 "bonus" => s.form.bonus = !s.form.bonus
@@ -426,6 +764,7 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 "extra_sources" => s.form.extra_sources = true
                 "isolate" => s.form.isolate = !s.form.isolate
                 "videos" => s.form.videos = !s.form.videos
+                "show_all" => { s.form.show_all = !s.form.show_all; send(mut s, "browse", mut cmds) }
                 _ => {}
             }
         }
@@ -447,6 +786,7 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 _ => ""
             }
             s.picking = move key
+            s.form.show_all = false
             s.form.path = if !current.is_empty() { move current }
                           else if !s.last_dir.is_empty() { s.last_dir.clone() }
                           else if !s.form.audio.is_empty() { std.path.parent(s.form.audio) ?? s.config.home.clone() }
@@ -482,6 +822,7 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Cancel => { s.picking = ""; s.page = 0; s.error = "" }
         .Manage(i, screen) => {
             let song = s.songs[i]
+            load_cover_for_song(mut s, song)
             s.form = Form {
                 pack: s.form.pack.clone(), online: true, id: song.id.clone()
                 romanize: s.form.romanize, extra_sources: true
@@ -507,6 +848,7 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.form.title = s.results[i].track.clone()
             s.form.artist = s.results[i].artist.clone()
             s.form.add_mode = "new"
+            s.wizard_step = 1u64
             s.screen = "Add song"
             cmds.send(.Browse("audio"))
         }
@@ -529,6 +871,7 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.form.id = s.songs[i].id.clone()
             s.form.video = ""
             s.form.offset_ms = 0
+            s.form.start_ms = 0u64
             s.has_video = s.songs[i].video
             s.lyric_offset = 0
             s.pending_status = ""
@@ -553,6 +896,9 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             if op == "reencode-video" {
                 s.form.video = ""
             }
+            if op == "play" {
+                s.form.start_ms = 0u64
+            }
             if s.playing { s.playing = false }
             if op == "download" && s.form.provider == "url" {
                 s.form.source = s.form.query.clone()
@@ -574,13 +920,15 @@ fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                     s.prog = move p
                 }
                 s.poll_tick += 1
-                cmds.after(std.time.millis(if s.busy == "play" { 20 } else { 50 }), .Poll)
+                let fast = s.busy == "play" || s.busy == "play-draft" || s.busy == "stop"
+                cmds.after(std.time.millis(if fast { 20 } else { 50 }), .Poll)
             } else {
                 let r = std.json.decode<Reply>(raw) ?? Reply { error: "Could not read the conversion result." }
                 receive(mut s, move r, mut cmds)
             }
         }
         .Tick(n) => { if n == s.seq && s.playing { tick(mut s, mut cmds) } }
+        other => ed_handle(mut s, move other, mut cmds)
     }
     move cmds
 }
@@ -589,15 +937,16 @@ pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost, WindowControls } {
         let json = std.sys.Fs.read_text("start.json") ?? "{}"
         let config = std.json.decode<Config>(json) ?? Config {}
-        let window = ui.Window.open(1060.0, 740.0, "SingPack", .Dark, .Standard {})
+        let window = ui.Window.open(1180.0, 760.0, "SingPack", .Dark, .Standard {})
         if !window.is_open() { return 2u8 }
         defer window.close()
         let last_dir = config.last_dir.clone()
         let state = State { host: window.host_handle(), config: move config, last_dir: move last_dir, client_titlebar: WindowControls.client_titlebar() }
-        let scene = ui.Scene.new<Msg>(1060.0, 740.0)
+        let scene = ui.Scene.new<Msg>(1180.0, 760.0)
         window.run_with(mut scene, mut state, 16u64, draw) { mut s, move msg, move cmds =>
             update(mut s, move msg, move cmds)
         }
+        release_all_covers(mut state)
         window.release_image(state.image)
         0u8
     }

@@ -13,14 +13,28 @@ fn label(mut v: ui.View<Msg>, key: str, value: str) {
 
 fn btn(mut v: ui.View<Msg>, key: str, value: str, move msg: Msg, primary: bool) {
     let danger = key == "delete"
+    let confirm = key == "finetune-no" || key == "ed-save"
     let st = v.style(ui.Style {
         radius: 8.0, pad: ui.Insets.xy(16.0, 9.0), font: ui.Font.aligned(14.0, ui.FACE_SEMIBOLD, .Center)
-        color: .Some(rgb(if primary { 0x16142a } else if danger { 0xffabb5 } else { 0xf0f0f8 }))
-        bg: .Some(rgb(if danger && primary { 0xff9ca8 } else if primary { 0xb7a1ff } else { 0x292c3d }))
-        hover_bg: .Some(rgb(if danger && primary { 0xffb8bf } else if primary { 0xcab9ff } else { 0x383b52 }))
-        pressed_bg: .Some(rgb(if danger && primary { 0xec8093 } else if primary { 0xa28af2 } else { 0x494e67 }))
+        color: .Some(rgb(if primary || confirm { 0x16142a } else if danger { 0xffabb5 } else { 0xf0f0f8 }))
+        bg: .Some(rgb(if danger && primary { 0xff9ca8 } else if confirm { 0x71ddbf } else if primary { 0xb7a1ff } else { 0x292c3d }))
+        hover_bg: .Some(rgb(if danger && primary { 0xffb8bf } else if confirm { 0x8be8ce } else if primary { 0xcab9ff } else { 0x383b52 }))
+        pressed_bg: .Some(rgb(if danger && primary { 0xec8093 } else if confirm { 0x57c5a6 } else if primary { 0xa28af2 } else { 0x494e67 }))
     })
     v.button_box(key, value, .Hug, .Fixed(38.0), st, move msg)
+}
+
+fn card_btn(mut v: ui.View<Msg>, key: str, value: str, move msg: Msg, accent: u8) {
+    // accent: 0 = neutral, 1 = primary/purple, 2 = teal/chart, 3 = danger
+    let fg = if accent == 1u8 || accent == 2u8 { 0x141325u32 } else if accent == 3u8 { 0xffa6b2u32 } else { 0xececf6u32 }
+    let bg = if accent == 1u8 { 0xb7a1ffu32 } else if accent == 2u8 { 0x71ddbfu32 } else if accent == 3u8 { 0x2c2030u32 } else { 0x272b3du32 }
+    let hbg = if accent == 1u8 { 0xcab9ffu32 } else if accent == 2u8 { 0x8be8ceu32 } else if accent == 3u8 { 0x46273bu32 } else { 0x363b52u32 }
+    let pbg = if accent == 1u8 { 0xa28af2u32 } else if accent == 2u8 { 0x58c4a6u32 } else if accent == 3u8 { 0x5c2e48u32 } else { 0x444963u32 }
+    let st = v.style(ui.Style {
+        radius: 7.0, pad: ui.Insets.xy(9.0, 5.0), font: ui.Font.aligned(12.5, ui.FACE_SEMIBOLD, .Center)
+        color: .Some(rgb(fg)), bg: .Some(rgb(bg)), hover_bg: .Some(rgb(hbg)), pressed_bg: .Some(rgb(pbg))
+    })
+    v.button_box(key, value, .Hug, .Fixed(30.0), st, move msg)
 }
 
 fn field_style(mut v: ui.View<Msg>) -> ui.FieldSpec {
@@ -82,9 +96,9 @@ fn sidebar(s: State, mut v: ui.View<Msg>) {
             text(mut v, "active", "CURRENT PACK", 11.0, 0x949bb6, true)
             text(mut v, "name", s.name, 16.0, 0xf7f6ff, true)
             v.spacer("gap", .Fill, .Fixed(5.0))
-            let managing = s.screen == "Songs" || s.screen == "Song preview" || s.screen == "Edit song" || s.screen == "Delete song" || (s.screen == "Lyrics & timing draft" && s.editing_draft)
+            let managing = s.screen == "Songs" || s.screen == "Song preview" || s.screen == "Edit song" || s.screen == "Delete song" || ((s.screen == "Lyrics & timing draft" || s.screen == "Draft preview") && s.editing_draft)
             links(mut v, "songs", "Songs  ·  ${s.songs.len()}", managing, .Go("Songs"))
-            let adding = s.screen == "Add song" || (s.screen == "Lyrics & timing draft" && !s.editing_draft) || s.screen == "Review library" || s.screen == "Import results"
+            let adding = s.screen == "Add song" || ((s.screen == "Lyrics & timing draft" || s.screen == "Draft preview") && !s.editing_draft) || s.screen == "Review library" || s.screen == "Import results"
             links(mut v, "add", "Add song", adding, .Go("Add song"))
             links(mut v, "check", "Check & build", s.screen == "Check & build", .Do("check"))
         }
@@ -174,11 +188,31 @@ fn progress_banner(s: State, mut v: ui.View<Msg>) {
 
 fn draw(s: State, mut v: ui.View<Msg>) {
     let root = v.style(ui.Style { bg: .Some(rgb(0x10121d)) })
+    let pick = !s.picking.is_empty()
+    if !pick && s.screen == "Chart editor" {
+        let pad = ui.Insets.xy(16.0, if s.client_titlebar { 8.0 } else { 12.0 })
+        v.col("ed-root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad, style: root }) { mut v =>
+            if s.client_titlebar {
+                v.row("titlebar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    text(mut v, "kicker", "SINGPACK   /   CHART EDITOR", 11.5, 0xb7a1ff, true)
+                    v.on_drag { e => if e.kind is .Start { .Some(.Window(.Drag)) } else { .None } }
+                    caption(mut v, "Minimize", "−", .Minimize)
+                    caption(mut v, "Maximize or restore", "□", .Maximize)
+                    caption(mut v, "Close", "×", .Close)
+                }
+            }
+            if !s.busy.is_empty() && s.busy != "play" && s.busy != "play-draft" && s.busy != "stop" {
+                progress_banner(s, mut v)
+            }
+            editor_screen(s, mut v)
+        }
+        return
+    }
+
     v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
         sidebar(s, mut v)
-        let pad = ui.Insets.xy(34.0, if s.client_titlebar { 12.0 } else { 28.0 })
-        v.col("main", ui.Box { h: .Fill, gap: 16.0, pad }) { mut v =>
-            let pick = !s.picking.is_empty()
+        let pad = ui.Insets.xy(30.0, if s.client_titlebar { 12.0 } else { 24.0 })
+        v.col("main", ui.Box { h: .Fill, gap: 14.0, pad }) { mut v =>
             v.row("titlebar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
                 text(mut v, "kicker", "LET’S SING 2025     /     PS4", 12.0, 0xb7a1ff, true)
                 if s.client_titlebar {
@@ -188,13 +222,16 @@ fn draw(s: State, mut v: ui.View<Msg>) {
                     caption(mut v, "Close", "×", .Close)
                 }
             }
-            text(mut v, "title", if pick { "Choose ${s.form.kind}" } else { s.screen.clone() }, 29.0, 0xf5f5ff, true)
-            if !s.busy.is_empty() && s.busy != "browse" && s.busy != "browse-open" && s.busy != "probe-audio" && s.busy != "inspect" && s.busy != "stop" {
+            let heading = if pick { "Choose ${s.form.kind}" }
+                          else if s.screen == "Draft preview" { "Preview & Finetune" }
+                          else { s.screen.clone() }
+            text(mut v, "title", heading, 28.0, 0xf5f5ff, true)
+            if !s.busy.is_empty() && s.busy != "browse" && s.busy != "browse-open" && s.busy != "probe-audio" && s.busy != "inspect" && s.busy != "stop" && s.busy != "covers" && s.busy != "play" && s.busy != "play-draft" {
                 progress_banner(s, mut v)
             } else if !s.error.is_empty() {
                 v.scroll("errors", ui.Box { max_h: 112.0 }) { mut v => text(mut v, "error", s.error, 14.0, 0xff9d9d, false) }
             } else if !s.status.is_empty() { text(mut v, "status", s.status, 14.0, 0x71ddbf, false) }
-            v.scroll(if pick { "picker" } else { s.screen.clone() }, ui.Box { h: .Fill, gap: 15.0 }) { mut v =>
+            v.scroll(if pick { "picker" } else { s.screen.clone() }, ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
                 if pick {
                     v.key(ui.KeyIn.Escape, ui.Mods {}, .Cancel)
                     picker(s, mut v)
@@ -204,13 +241,17 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     }
 }
 
-fn pages(mut v: ui.View<Msg>, page: u64, total: u64) {
-    if total <= 30 { return }
+fn pages_n(mut v: ui.View<Msg>, page: u64, total: u64, per_page: u64) {
+    if total <= per_page { return }
     v.row("pages", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-        label(mut v, "range", "${page*30+1}–${std.num.min((page+1)*30, total)} of $total")
+        label(mut v, "range", "${page*per_page+1}–${std.num.min((page+1)*per_page, total)} of $total")
         if page > 0 { btn(mut v, "prev", "Previous", .Page(page-1), false) }
-        if (page+1)*30 < total { btn(mut v, "next", "Next", .Page(page+1), false) }
+        if (page+1)*per_page < total { btn(mut v, "next", "Next", .Page(page+1), false) }
     }
+}
+
+fn pages(mut v: ui.View<Msg>, page: u64, total: u64) {
+    pages_n(mut v, page, total, 30u64)
 }
 
 fn picker(s: State, mut v: ui.View<Msg>) {
@@ -220,9 +261,10 @@ fn picker(s: State, mut v: ui.View<Msg>) {
         input(mut v, "path", "Folder path", s.form.path)
         btn(mut v, "go", "Go", .Do("browse"), false)
     }
-    v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+    v.row("actions", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
         btn(mut v, "close", "Cancel", .Cancel, false)
         if s.form.kind == "folder" { btn(mut v, "select", "Choose folder", .Select, true) }
+        else { ui.kit.switch(mut v, "show-all", "Show all files", s.form.show_all, .Toggle("show_all"), .Dark) }
     }
     pages(mut v, s.page, s.entries.len())
     if s.entries.is_empty() { label(mut v, "empty", "No matching files or folders.") }
@@ -256,6 +298,128 @@ fn workspace(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+fn trunc_str(s: str, max_chars: u64) -> str {
+    let out = ""
+    let count = 0u64
+    let byte_end = 0u64
+    let len = s.len()
+    while byte_end < len && count < max_chars {
+        let d = std.text.decode_char(s, byte_end)
+        let next = byte_end + d.len
+        if next <= byte_end { break }
+        byte_end = next
+        count += 1u64
+    }
+    if byte_end >= len {
+        s.clone()
+    } else {
+        out.push(s[0u64..byte_end])
+        out.push("…")
+        out
+    }
+}
+
+fn thumb_badge(mut v: ui.View<Msg>, key: str, value: str, tint: u32) {
+    let box_st = v.style(ui.Style {
+        radius: 6.0, pad: ui.Insets.xy(7.0, 3.0)
+        bg: .Some(ui.Color.from_rgb(0x0b0d18, 0.82))
+        border_w: 1.0, border: .Some(ui.Color.from_rgb(tint, 0.48))
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(rgb(tint)), font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: box_st }) { mut v =>
+        v.text("t", value, txt_st)
+    }
+}
+
+fn song_card(s: State, mut v: ui.View<Msg>, i: u64, card_w: f32, thumb_h: f32) {
+    let song = s.songs[i]
+    let card_st = v.style(ui.Style {
+        radius: 12.0, bg: .Some(rgb(0x1a1e2e))
+        border_w: 1.0, border: .Some(rgb(0x2b3047))
+        hover_border: .Some(rgb(0x7c68d4))
+        clip_children: true
+    })
+    let thumb_wrap_st = v.style(ui.Style {
+        bg: .Some(rgb(0x121524)), clip_children: true
+    })
+    let fallback_bg = match song.genre {
+        "Rock" => 0x2a1d32u32
+        "Ballad" => 0x1a273au32
+        _ => 0x201f3au32
+    }
+    let fallback_st = v.style(ui.Style {
+        bg: .Some(rgb(fallback_bg))
+    })
+    let note_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(0xb7a1ff, 0.48))
+        font: ui.Font.aligned(42.0, ui.FACE_SEMIBOLD, .Center)
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(rgb(0xf6f6ff)), font: ui.Font.sized(14.5, ui.FACE_SEMIBOLD)
+    })
+    let artist_st = v.style(ui.Style {
+        color: .Some(rgb(0xb1b7ce)), font: ui.Font.sized(12.5, 0u8)
+    })
+    let meta_st = v.style(ui.Style {
+        color: .Some(rgb(0x828aa6)), font: ui.Font.sized(11.0, 0u8)
+    })
+
+    v.col_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }) { mut v =>
+        // Square 1:1 album-art cover header (clickable to preview)
+        v.stack("thumb", ui.Box { w: .Fill, h: .Fixed(thumb_h), style: thumb_wrap_st }) { mut v =>
+            v.on_click(.Play(i))
+            let img = s.cover_ids.lookup(song.id) ?? ui.ImageId.none()
+            if !img.is_none() {
+                v.image("art", ui.Size { w: card_w, h: thumb_h }, img)
+            } else {
+                v.col("placeholder", ui.Box { w: .Fill, h: .Fill, justify: .Center, align: .Center, style: fallback_st }) { mut v =>
+                    v.text_box("glyph", "♪", .Fill, .Hug, note_st)
+                }
+            }
+            // Corner badges overlay
+            v.col("overlay", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0) }) { mut v =>
+                v.row("top-badges", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    if !song.coopfriendly.is_empty() {
+                        thumb_badge(mut v, "coop", "Co-op", 0xd4adff)
+                    }
+                    v.space()
+                    if song.video {
+                        thumb_badge(mut v, "vid", "Video", 0x71ddbf)
+                    } else {
+                        thumb_badge(mut v, "aud", "Audio", 0xb8bfd6)
+                    }
+                }
+                v.space()
+                v.row("bot-badges", ui.Box { align: .Center }) { mut v =>
+                    v.space()
+                    thumb_badge(mut v, "play-hint", "▶ Preview", 0xf2eeff)
+                }
+            }
+        }
+        // Card info body
+        v.col("info", ui.Box { pad: ui.Insets { left: 10.0, top: 9.0, right: 10.0, bottom: 7.0 }, gap: 2.5 }) { mut v =>
+            v.text_box("title", trunc_str(song.title, 22u64), .Fill, .Hug, title_st)
+            v.text_box("artist", trunc_str(song.artist, 25u64), .Fill, .Hug, artist_st)
+            let year_str = if song.year > 0 { " · ${song.year}" } else { "" }
+            v.text_box("meta", "${song.genre} · ${song.difficulty}$year_str", .Fill, .Hug, meta_st)
+        }
+        // Card action footer
+        v.row("actions", ui.Box { pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 9.0 }, gap: 4.0, align: .Center }) { mut v =>
+            card_btn(mut v, "play", "Play", .Play(i), 0u8)
+            v.describe_label("Preview ${song.title}")
+            card_btn(mut v, "chart", "Chart", .OpenEditor("pack", i.to_i64()), 2u8)
+            v.describe_label("Open Chart Editor for ${song.title}")
+            card_btn(mut v, "edit", "Edit", .Manage(i, "Edit song"), 0u8)
+            v.describe_label("Edit ${song.title} by ${song.artist}")
+            v.space()
+            card_btn(mut v, "del", "×", .Manage(i, "Delete song"), 3u8)
+            v.describe_label("Delete ${song.title} by ${song.artist}")
+        }
+    }
+}
+
 fn songs(s: State, mut v: ui.View<Msg>) {
     label(mut v, "location", s.form.pack)
     v.row("actions", ui.Box { gap: 10.0 }) { mut v =>
@@ -268,38 +432,45 @@ fn songs(s: State, mut v: ui.View<Msg>) {
         let song = s.songs[i]
         if s.search.is_empty() || std.text.lower("${song.artist} ${song.title} ${song.id}").contains(s.search) { matches.push(i) }
     }
-    pages(mut v, s.page, matches.len())
+    pages_n(mut v, s.page, matches.len(), 24u64)
     if s.songs.is_empty() {
         v.col("first", ui.Box { style: panel(mut v), gap: 12.0 }) { mut v =>
             text(mut v, "title", "Add your first song", 21.0, 0xf6f5ff, true)
-            label(mut v, "body", "Pick audio, video & lyrics in one screen, review the timing draft, then add straight to your pack.")
+            label(mut v, "body", "Pick your files, sync lyrics, preview live, and finetune in the drag-and-drop chart editor.")
             v.row("options", ui.Box { gap: 10.0 }) { mut v =>
                 btn(mut v, "add-first", "Add song", .Go("Add song"), true)
                 btn(mut v, "download", "Find online", .Go("Download"), false)
             }
         }
-    } else if matches.is_empty() { label(mut v, "none", "No matching songs.") }
-    v.col("tracks", ui.Box { gap: 5.0 }) { mut v =>
-        let row = v.style(ui.Style { radius: 9.0, bg: .Some(rgb(0x1c1f2e)), pad: ui.Insets.xy(14.0, 12.0) })
-        for n in (s.page*30)..std.num.min((s.page+1)*30, matches.len()) {
-            let i = matches[n]
-            let song = s.songs[i]
-            v.row_ix(i, ui.Box { style: row, align: .Center, gap: 10.0 }) { mut v =>
-                btn(mut v, "play", "Preview", .Play(i), false)
-                v.col("track", ui.Box { gap: 4.0 }) { mut v =>
-                    text(mut v, "title", song.title, 16.0, 0xf5f5ff, true)
-                    label(mut v, "artist", "${song.artist}    /    ${song.id}")
-                }
-                v.col("tags", ui.Box { w: .Fixed(138.0), gap: 4.0 }) { mut v =>
-                    label(mut v, "tags", "${song.genre} · ${song.difficulty}")
-                    let voices = if song.coopfriendly.is_empty() { "Solo" } else { "Co-op" }
-                    label(mut v, "mode", if song.video { "$voices · Video" } else { "$voices · Audio only" })
-                }
-                btn(mut v, "edit", "Edit", .Manage(i, "Edit song"), false)
-                v.describe_label("Edit ${song.title} by ${song.artist}")
-                btn(mut v, "delete", "Delete", .Manage(i, "Delete song"), false)
-                v.describe_label("Delete ${song.title} by ${song.artist}")
-            }
+        return
+    }
+    if matches.is_empty() {
+        label(mut v, "none", "No matching songs.")
+        return
+    }
+
+    let vp_w = v.vp().w
+    let content_w = std.num.max(520.0, vp_w - 212.0 - 60.0)
+    let col_count = if content_w >= 820.0 { 4u64 } else if content_w >= 620.0 { 3u64 } else { 2u64 }
+    let card_w = std.num.max(190.0, (content_w - (col_count - 1u64).to_f32() * 14.0) / col_count.to_f32())
+    let thumb_h = card_w
+
+    let first = s.page * 24u64
+    let end = std.num.min(first + 24u64, matches.len())
+    if col_count == 4u64 {
+        let cols: [ui.GridTrack; 4] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
+        v.grid("cards", ui.Box { w: .Fill, gap: 14.0 }, cols) { mut v =>
+            for n in first..end { song_card(s, mut v, matches[n], card_w, thumb_h) }
+        }
+    } else if col_count == 3u64 {
+        let cols: [ui.GridTrack; 3] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
+        v.grid("cards", ui.Box { w: .Fill, gap: 14.0 }, cols) { mut v =>
+            for n in first..end { song_card(s, mut v, matches[n], card_w, thumb_h) }
+        }
+    } else {
+        let cols: [ui.GridTrack; 2] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }]
+        v.grid("cards", ui.Box { w: .Fill, gap: 14.0 }, cols) { mut v =>
+            for n in first..end { song_card(s, mut v, matches[n], card_w, thumb_h) }
         }
     }
 }
@@ -336,11 +507,25 @@ fn manage(s: State, mut v: ui.View<Msg>) {
         }
         return
     }
-    label(mut v, "id", "Song ID    /    ${f.id}")
+    v.row("song-head", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+        let img = s.cover_ids.lookup(f.id) ?? ui.ImageId.none()
+        if !img.is_none() {
+            let cov_st = v.style(ui.Style { radius: 10.0, clip_children: true, border_w: 1.0, border: .Some(rgb(0x363b54)) })
+            v.col("cov", ui.Box { w: .Fixed(64.0), h: .Fixed(64.0), style: cov_st }) { mut v =>
+                v.image("img", ui.Size { w: 64.0, h: 64.0 }, img)
+            }
+        }
+        v.col("meta", ui.Box { gap: 3.0 }) { mut v =>
+            text(mut v, "t", f.title, 18.0, 0xf6f5ff, true)
+            label(mut v, "id", "${f.artist}    /    ID: ${f.id}")
+        }
+        v.space()
+        btn(mut v, "ed-save", "Open Chart Editor", .OpenEditor("pack", -1i64), true)
+    }
     v.row("tabs", ui.Box { gap: 8.0 }) { mut v =>
         btn(mut v, "details", "Details", .EditTab("details"), s.edit_tab == "details")
         btn(mut v, "media", "Cover, video & preview", .EditTab("media"), s.edit_tab == "media")
-        btn(mut v, "advanced", "Advanced", .EditTab("advanced"), s.edit_tab == "advanced")
+        btn(mut v, "advanced", "Re-chart & lyrics", .EditTab("advanced"), s.edit_tab == "advanced")
     }
     v.col("editor", ui.Box { style: panel(mut v), gap: 15.0 }) { mut v =>
         if s.edit_tab == "media" {
@@ -359,7 +544,7 @@ fn manage(s: State, mut v: ui.View<Msg>) {
             input(mut v, "start", "New start time in seconds", f.start)
         } else if s.edit_tab == "advanced" {
             text(mut v, "adv-head", "Vocals & lyrics re-charting", 16.0, 0xe4d8ff, true)
-            label(mut v, "adv-about", "Rescan vocals from the packaged audio and/or fetch fresh synced lyrics without re-encoding audio or video.")
+            label(mut v, "adv-about", "Rescan vocals from the packaged audio and/or fetch fresh synced lyrics, preview live, then finetune in the chart editor or save straight to your pack.")
             v.row("adv-meta", ui.Box { gap: 12.0 }) { mut v =>
                 v.col("adv-artist", ui.Box { gap: 6.0 }) { mut v =>
                     label(mut v, "lbl", "Artist (used for online lyrics)")
@@ -403,7 +588,7 @@ fn manage(s: State, mut v: ui.View<Msg>) {
                     btn(mut v, "rescan-both", "Rescan vocals & resync lyrics", .Do("rescan-both"), true)
                 }
             }
-            label(mut v, "adv-hint", "Opens the editable timing draft before overwriting this song's packaged chart.")
+            label(mut v, "adv-hint", "Opens live preview with the option to finetune in the drag-and-drop chart editor before overwriting this song's chart.")
         } else {
             label(mut v, "song", "Title")
             input(mut v, "title", "Song title", f.title)
@@ -458,34 +643,96 @@ fn song_settings_section(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+fn wizard_stepper(mut v: ui.View<Msg>, step: u64) {
+    let bar_st = v.style(ui.Style {
+        pad: ui.Insets.xy(14.0, 10.0), bg: .Some(rgb(0x161926))
+        radius: 10.0, border_w: 1.0, border: .Some(rgb(0x282d42))
+    })
+    v.row("stepper", ui.Box { align: .Center, gap: 8.0, style: bar_st }) { mut v =>
+        step_chip(mut v, "s1", "1. File select", step == 1u64, step > 1u64)
+        label(mut v, "a1", "›")
+        step_chip(mut v, "s2", "2. Lyrics sync", step == 2u64, step > 2u64)
+        label(mut v, "a2", "›")
+        step_chip(mut v, "s3", "3. Preview", step == 3u64, step > 3u64)
+        label(mut v, "a3", "›")
+        step_chip(mut v, "s4", "4. Finetune", step >= 3u64, false)
+    }
+}
+
+priv fn step_chip(mut v: ui.View<Msg>, key: str, title: str, active: bool, done: bool) {
+    let bg = if active { 0x352c55u32 } else if done { 0x183029u32 } else { 0x1f2334u32 }
+    let border = if active { 0xb7a1ffu32 } else if done { 0x71ddbfu32 } else { 0x2e3348u32 }
+    let fg = if active { 0xf0e9ffu32 } else if done { 0x71ddbfu32 } else { 0x8f96b0u32 }
+    let box_st = v.style(ui.Style {
+        radius: 8.0, pad: ui.Insets.xy(11.0, 5.0)
+        bg: .Some(rgb(bg)), border_w: 1.0, border: .Some(rgb(border))
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(rgb(fg)), font: ui.Font.sized(12.5, if active || done { ui.FACE_SEMIBOLD } else { 0u8 })
+    })
+    let prefix = if done { "✓ " } else { "" }
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: box_st }) { mut v =>
+        v.text("t", "$prefix$title", txt_st)
+    }
+}
+
 fn add_new_song(s: State, mut v: ui.View<Msg>) {
     let f = s.form
-    v.col("media-card", ui.Box { style: panel(mut v), gap: 12.0 }) { mut v =>
-        text(mut v, "media-head", "1. Media", 16.0, 0xe4d8ff, true)
-        file(mut v, "audio", "Audio file    ·    FLAC, MP3, WAV, Ogg or M4A", f.audio)
-        file(mut v, "video", "Background video (optional)    ·    VP9 or H.264 MP4", f.video)
-        file(mut v, "cover", "Cover image (optional)    ·    Defaults to embedded artwork or a video frame", f.cover)
-    }
-    v.col("meta-card", ui.Box { style: panel(mut v), gap: 12.0 }) { mut v =>
-        text(mut v, "meta-head", "2. Song & lyrics", 16.0, 0xe4d8ff, true)
-        v.row("metadata", ui.Box { gap: 10.0 }) { mut v =>
-            v.col("artist-col", ui.Box { gap: 6.0 }) { mut v =>
-                label(mut v, "lbl", "Artist")
-                input(mut v, "artist", "Auto from tags or filename", f.artist)
-            }
-            v.col("title-col", ui.Box { gap: 6.0 }) { mut v =>
-                label(mut v, "lbl", "Title")
-                input(mut v, "title", "Auto from tags or filename", f.title)
-            }
-            v.col("id-col", ui.Box { w: .Fixed(190.0), gap: 6.0 }) { mut v =>
-                label(mut v, "lbl", "Song ID (auto)")
-                input(mut v, "id", "Auto from title", f.id)
+    wizard_stepper(mut v, s.wizard_step)
+    let compact_panel = v.style(ui.Style { pad: ui.Insets.xy(16.0, 12.0), bg: .Some(rgb(0x1c1f2e)), radius: 12.0, border_w: 1.0, border: .Some(rgb(0x2a2e42)) })
+
+    if s.wizard_step <= 1u64 {
+        // Step 1: File select
+        v.col("media-card", ui.Box { style: compact_panel, gap: 8.0 }) { mut v =>
+            text(mut v, "media-head", "Step 1 · Select media files", 15.5, 0xe4d8ff, true)
+            file(mut v, "audio", "Audio file    ·    All audio formats (MP3, FLAC, WAV, Ogg, M4A, Opus, WMA, DSD, MIDI, trackers & more)", f.audio)
+            file(mut v, "video", "Background video (optional)    ·    All video formats (MP4, MKV, WebM, MOV, AVI, WMV, FLV, MPEG, TS & more)", f.video)
+            file(mut v, "cover", "Cover image / thumbnail (optional)    ·    Defaults to embedded artwork or a video frame", f.cover)
+        }
+        v.col("meta-card", ui.Box { style: compact_panel, gap: 8.0 }) { mut v =>
+            text(mut v, "meta-head", "Song details", 15.5, 0xe4d8ff, true)
+            v.row("metadata", ui.Box { gap: 10.0 }) { mut v =>
+                v.col("artist-col", ui.Box { gap: 5.0 }) { mut v =>
+                    label(mut v, "lbl", "Artist")
+                    input(mut v, "artist", "Auto from tags or filename", f.artist)
+                }
+                v.col("title-col", ui.Box { gap: 5.0 }) { mut v =>
+                    label(mut v, "lbl", "Title")
+                    input(mut v, "title", "Auto from tags or filename", f.title)
+                }
+                v.col("id-col", ui.Box { w: .Fixed(190.0), gap: 5.0 }) { mut v =>
+                    label(mut v, "lbl", "Song ID (auto)")
+                    input(mut v, "id", "Auto from title", f.id)
+                }
             }
         }
+        song_settings_section(s, mut v)
+        v.row("actions", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            btn(mut v, "next-sync", "Continue to Lyrics Sync  →", .WizardStep(2u64), true)
+            btn(mut v, "manual-ed", "Create manually in Chart Editor", .OpenEditor("blank", -1i64), false)
+        }
+        return
+    }
+
+    // Step 2: Lyrics sync
+    v.col("track-bar", ui.Box { style: panel(mut v), gap: 8.0 }) { mut v =>
+        v.row("track-row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            let track_name = if f.artist.is_empty() && f.title.is_empty() { f.audio.clone() } else { "${f.artist}  —  ${f.title}" }
+            v.col("info", ui.Box { gap: 3.0 }) { mut v =>
+                text(mut v, "tr", track_name, 16.0, 0xf6f5ff, true)
+                let vid_txt = if f.video.is_empty() { "No video" } else { "Video attached" }
+                let cov_txt = if f.cover.is_empty() { "Auto thumbnail" } else { "Custom thumbnail" }
+                label(mut v, "sub", "Audio: ${f.audio}  ·  $vid_txt  ·  $cov_txt")
+            }
+            btn(mut v, "change-files", "← Change files", .WizardStep(1u64), false)
+        }
+    }
+    v.col("lyrics-card", ui.Box { style: panel(mut v), gap: 12.0 }) { mut v =>
+        text(mut v, "meta-head", "Step 2 · Lyrics & vocal sync", 16.0, 0xe4d8ff, true)
         ui.kit.switch(mut v, "no_lyrics", "No on-screen lyrics (video already has lyrics)", f.no_lyrics, .Toggle("no_lyrics"), .Dark)
         if !f.no_lyrics {
             v.col("lyrics-col", ui.Box { gap: 6.0 }) { mut v =>
-                label(mut v, "lbl", "Lyrics    ·    Auto-fetched across 17 free online providers (or paste lyrics / LRC)")
+                label(mut v, "lbl", "Lyrics    ·    Auto-fetched across 17 free online providers (or paste plain / LRC lyrics)")
                 v.row("lyrics-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                     input(mut v, "lyrics", "Auto-fetch online, or paste plain/LRC lyrics", f.lyrics)
                     btn(mut v, "lookup", "Fetch online", .Do("lyrics"), false)
@@ -506,10 +753,11 @@ fn add_new_song(s: State, mut v: ui.View<Msg>) {
         }
         ui.kit.switch(mut v, "isolate", "Separate vocals from backing track (recommended)", f.isolate, .Toggle("isolate"), .Dark)
     }
-    song_settings_section(s, mut v)
     v.row("actions", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-        btn(mut v, "create", "Generate lyrics & timing draft", .Do("autochart"), true)
-        if !f.video.is_empty() { label(mut v, "vid-hint", "Video encodes in parallel with audio & cover after draft review.") }
+        btn(mut v, "back-files", "← Back to File Select", .WizardStep(1u64), false)
+        btn(mut v, "manual-ed", "Open Blank Chart Editor", .OpenEditor("blank", -1i64), false)
+        v.space()
+        btn(mut v, "create", "Sync & Preview Chart  →", .Do("autochart"), true)
     }
 }
 
@@ -527,15 +775,18 @@ fn add_chart_file(s: State, mut v: ui.View<Msg>) {
             input(mut v, "id", "Unique song ID", f.id)
             file(mut v, "audio", "Audio file", f.audio)
             file(mut v, "cover", "Cover image (optional)", f.cover)
-            file(mut v, "video", "Background video (optional)    ·    VP9 or H.264 MP4", f.video)
+            file(mut v, "video", "Background video (optional)    ·    All video formats (MP4, MKV, WebM, MOV, AVI, WMV, FLV, MPEG, TS & more)", f.video)
             ui.kit.switch(mut v, "no_lyrics", "No on-screen lyrics (video already has lyrics)", f.no_lyrics, .Toggle("no_lyrics"), .Dark)
         }
     }
     if s.chart_ready {
         song_settings_section(s, mut v)
-        btn(mut v, "add", "Add song to pack", .Do("add"), true)
+        v.row("import-actions", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            btn(mut v, "add", "Add song to pack", .Do("add"), true)
+            btn(mut v, "ed-import", "Open in Chart Editor", .OpenEditor("import", -1i64), false)
+        }
     } else {
-        label(mut v, "help", "Pick an UltraStar .txt file to review its audio, cover, video and settings right here.")
+        label(mut v, "help", "Pick an UltraStar .txt file to review, edit in the Chart Editor, or add directly to your pack.")
     }
 }
 
@@ -576,7 +827,7 @@ fn downloads(s: State, mut v: ui.View<Msg>) {
             ui.kit.switch(mut v, "romanize", "Romanize draft lyrics", s.form.romanize, .Toggle("romanize"), .Dark)
             ui.kit.switch(mut v, "no_lyrics", "No on-screen lyrics", s.form.no_lyrics, .Toggle("no_lyrics"), .Dark)
         }
-        label(mut v, "draft", "Downloads audio, video & cover, then generates your draft with 17 free online lyrics providers.")
+        label(mut v, "draft", "Downloads audio, video & cover, then generates your draft with 17 free online lyrics providers and opens Preview.")
     } else if !youtube {
         label(mut v, "draft", "Auto chart is unavailable. You can still download the files.")
     }
@@ -603,7 +854,7 @@ fn downloads(s: State, mut v: ui.View<Msg>) {
 }
 
 fn body(s: State, mut v: ui.View<Msg>) {
-    if (s.screen == "Add song" || s.screen == "Lyrics & timing draft") && !s.download_status.is_empty() {
+    if (s.screen == "Add song" || s.screen == "Draft preview" || s.screen == "Lyrics & timing draft") && !s.download_status.is_empty() {
         label(mut v, "download-status", s.download_status)
     }
     match s.screen {
@@ -620,6 +871,7 @@ fn body(s: State, mut v: ui.View<Msg>) {
         "Songs" => songs(s, mut v)
         "Edit song" | "Delete song" => manage(s, mut v)
         "Song preview" => player(s, mut v)
+        "Draft preview" => draft_preview(s, mut v)
         "Add song" => {
             v.row("tabs", ui.Box { gap: 8.0 }) { mut v =>
                 btn(mut v, "mode-new", "New song", .Edit("add_mode", "new"), s.form.add_mode == "new")
@@ -676,9 +928,9 @@ fn body(s: State, mut v: ui.View<Msg>) {
         _ => {
             text(mut v, "prepare", "Prepare your songs", 19.0, 0xf6f5ff, true)
             label(mut v, "inputs", "Keep each chart, recording, cover image and optional video together outside your pack.")
-            label(mut v, "auto", "Use Auto chart for a recording up to 20 minutes long. Check the draft before saving.")
+            label(mut v, "auto", "Use Auto chart (File select → Lyrics sync → Preview → Finetune) or jump straight into the drag-and-drop Chart Editor.")
             text(mut v, "video", "Background video", 19.0, 0xf6f5ff, true)
-            label(mut v, "format", "Choose a VP9 or H.264 MP4 in Review song. The picture should start in sync with your audio.")
+            label(mut v, "format", "Choose any local video file (MP4, MKV, WebM, MOV, AVI, WMV, FLV, MPEG, TS, ProRes, RM, Bink & more). The picture should start in sync with your audio.")
             label(mut v, "bink", "SingPack converts it to Bink 2 at 720p and 25 fps. Select Unset for a black background.")
             text(mut v, "build", "Package for PS4", 19.0, 0xf6f5ff, true)
             label(mut v, "pkg", "Run Check & build to validate the pack and create a PKG beside the pack folder.")

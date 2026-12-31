@@ -1,18 +1,25 @@
 namespace singpack
 
 fn tick(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, ui.WindowHost } {
-    s.elapsed = std.num.min((std.perf.now_ns() - s.started) / 1000000, s.duration)
-    let frame = std.num.min(s.elapsed / 80 + 1, s.frames)
-    if frame != s.frame {
-        let bytes: Vec<u8> = std.sys.Fs.read("frames/f$frame.rgba") ?? []
-        if bytes.len() == 384 * 216 * 4 {
-            let id = ui.WindowHost.image(s.host, s.image.raw.to_u64(), bytes.view_of(), 384, 216)
-            if id != 0 { s.image = ui.ImageId { raw: id.to_u32() }; s.frame = frame }
-        } else if (std.sys.Fs.read_text("frames/error") ?? "") == "decode" {
-            s.status = "Video unavailable. Showing the chart over black."
-            s.frame = 0
-            s.frames = 0
+    let delta_ms = (std.perf.now_ns() - s.started) / 1000000u64
+    s.elapsed = std.num.min(s.play_start + delta_ms, s.duration)
+    if s.frames > 0u64 {
+        let rel = if s.elapsed >= s.play_start { s.elapsed - s.play_start } else { 0u64 }
+        let frame = std.num.min(rel / 80u64 + 1u64, s.frames)
+        if frame != s.frame {
+            let bytes: Vec<u8> = std.sys.Fs.read("frames/f$frame.rgba") ?? []
+            if bytes.len() == 384 * 216 * 4 {
+                let id = ui.WindowHost.image(s.host, s.image.raw.to_u64(), bytes.view_of(), 384, 216)
+                if id != 0 { s.image = ui.ImageId { raw: id.to_u32() }; s.frame = frame }
+            } else if (std.sys.Fs.read_text("frames/error") ?? "") == "decode" {
+                s.status = "Video unavailable. Showing the chart over black."
+                s.frame = 0
+                s.frames = 0
+            }
         }
+    }
+    if s.screen == "Chart editor" && s.ed_follow && s.ed_drag_mode.is_empty() {
+        ed_follow_playhead(mut s)
     }
     s.playing = s.elapsed < s.duration
     if s.playing { cmds.after(std.time.millis(32), .Tick(s.seq)) }
@@ -29,6 +36,15 @@ fn format_offset(ms: i64) -> str {
     else { "+$sec.${frac}s" }
 }
 
+fn format_clock_ms(ms: u64) -> str {
+    let total_sec = ms / 1000u64
+    let mins = total_sec / 60u64
+    let secs = total_sec % 60u64
+    let tenths = (ms % 1000u64) / 100u64
+    let s_pad = if secs < 10u64 { "0$secs" } else { "$secs" }
+    "$mins:$s_pad.$tenths"
+}
+
 fn small_btn(mut v: ui.View<Msg>, key: str, value: str, move msg: Msg, primary: bool) {
     let st = v.style(ui.Style {
         radius: 7.0, pad: ui.Insets.xy(11.0, 6.0), font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center)
@@ -38,6 +54,189 @@ fn small_btn(mut v: ui.View<Msg>, key: str, value: str, move msg: Msg, primary: 
         pressed_bg: .Some(rgb(if primary { 0xa28af2 } else { 0x494e67 }))
     })
     v.button_box(key, value, .Hug, .Fixed(34.0), st, move msg)
+}
+
+fn scrub_timeline_bar(s: State, mut v: ui.View<Msg>, width: f32) {
+    let dur = if s.duration > 0u64 { s.duration.to_f32() } else { 1.0 }
+    let frac = ui.clamp01(s.elapsed.to_f32() / dur)
+    let bar_h = 26.0
+    let box_st = v.style(ui.Style {
+        radius: 8.0, bg: .Some(rgb(0x141724))
+        border_w: 1.0, border: .Some(rgb(0x2e334a))
+        clip_children: true
+    })
+    v.stack("scrub-bar", ui.Box { w: .Fixed(width), h: .Fixed(bar_h), style: box_st }) { mut v =>
+        v.canvas("scrub-canvas", ui.Size { w: width, h: bar_h }) { mut c, _t =>
+            let mid_y = bar_h * 0.5
+            // Track base
+            c.line(ui.canvas.Pt.new(8.0, mid_y), ui.canvas.Pt.new(width - 8.0, mid_y),
+                ui.canvas.StrokeStyle { width: 4.0, ink: ui.Color.from_rgb(0x3a405a, 0.9) })
+            // Note activity ticks
+            let span = width - 16.0
+            let step_count = 0u64
+            if s.screen == "Draft preview" {
+                let stride = std.num.max(1u64, s.ed_notes.len() / 160u64)
+                let idx = 0u64
+                while idx < s.ed_notes.len() && step_count < 160u64 {
+                    let n = s.ed_notes[idx]
+                    let x1 = 8.0 + span * ui.clamp01(n.start.to_f32() / dur)
+                    let x2 = std.num.max(x1 + 1.5, 8.0 + span * ui.clamp01(n.end.to_f32() / dur))
+                    let ink = if n.kind == "*" { 0xffcf60u32 } else if n.player == 2u64 { 0xd4adffu32 } else { 0x71ddbfu32 }
+                    c.line(ui.canvas.Pt.new(x1, mid_y), ui.canvas.Pt.new(x2, mid_y),
+                        ui.canvas.StrokeStyle { width: 7.0, ink: ui.Color.from_rgb(ink, 0.55) })
+                    idx += stride
+                    step_count += 1u64
+                }
+            } else {
+                let stride = std.num.max(1u64, s.notes.len() / 160u64)
+                let idx = 0u64
+                while idx < s.notes.len() && step_count < 160u64 {
+                    let n = s.notes[idx]
+                    let x1 = 8.0 + span * ui.clamp01(n.start.to_f32() / dur)
+                    let x2 = std.num.max(x1 + 1.5, 8.0 + span * ui.clamp01(n.end.to_f32() / dur))
+                    let ink = if n.bonus { 0xffcf60u32 } else if n.player == 2u64 { 0xd4adffu32 } else { 0x71ddbfu32 }
+                    c.line(ui.canvas.Pt.new(x1, mid_y), ui.canvas.Pt.new(x2, mid_y),
+                        ui.canvas.StrokeStyle { width: 7.0, ink: ui.Color.from_rgb(ink, 0.55) })
+                    idx += stride
+                    step_count += 1u64
+                }
+            }
+            // Filled played portion + playhead needle
+            let px = 8.0 + span * frac
+            if px > 8.0 {
+                c.line(ui.canvas.Pt.new(8.0, mid_y), ui.canvas.Pt.new(px, mid_y),
+                    ui.canvas.StrokeStyle { width: 4.0, ink: rgb(0xb7a1ff) })
+            }
+            c.line(ui.canvas.Pt.new(px, 2.0), ui.canvas.Pt.new(px, bar_h - 2.0),
+                ui.canvas.StrokeStyle { width: 2.5, ink: rgb(0xffffff) })
+        }
+    }
+    let dur_u64 = s.duration
+    v.on_drag { ev =>
+        if (ev.kind is .Start) || (ev.kind is .End) {
+            let span = std.num.max(1.0, ev.rect.w - 16.0)
+            let r = ui.clamp01((ev.x - ev.rect.x - 8.0) / span)
+            let target = (r * dur_u64.to_f32()).to_u64()
+            .Some(.PreviewSeek(target))
+        } else {
+            .None
+        }
+    }
+}
+
+fn ed_line_for_time(breaks: Vec<u64>, t_ms: u64) -> u64 {
+    let ln = 0u64
+    for b in breaks {
+        if b <= t_ms { ln += 1u64 } else { break }
+    }
+    ln
+}
+
+fn editor_preview_lane(s: State, mut v: ui.View<Msg>, cw: f32, ch: f32, voice: u64, duet: bool, off: i64) {
+    let color = if voice == 1 { 0x70f4cdu32 } else { 0xd4adffu32 }
+    let el = s.elapsed.to_i64()
+    let dur = if s.duration > 0u64 { s.duration.to_i64() } else { 180000i64 }
+    let step = (ch - 10.0) / 4.0
+    let mid = ch * 0.5
+    let pitch_scale = std.num.max(1.2, ch * 0.032)
+    let active_line = 0u64
+    let found_line = false
+    for n in s.ed_notes {
+        if n.player == voice {
+            let ne = std.num.min(dur, n.end.to_i64() + off)
+            if ne <= 0i64 { continue }
+            active_line = ed_line_for_time(s.ed_breaks, n.start)
+            found_line = true
+            if ne > el { break }
+        }
+    }
+    let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x070719, 0.72)), radius: 8.0 })
+    let playhead_x = std.num.min(112.0, cw * 0.18)
+    let px_per_ms = (cw - playhead_x) / 4800.0
+    v.col("ed-lane$voice", ui.Box { w: .Fixed(cw), gap: 4.0, style: shade }) { mut v =>
+        v.canvas("pitch", ui.Size { w: cw, h: ch }) { mut c, _time =>
+            for i in 0..5u64 {
+                let y = 7.0 + i.to_f32() * step
+                c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(cw, y),
+                    ui.canvas.StrokeStyle { ink: ui.Color.from_rgb(0xffffff, 0.16) })
+            }
+            let drawn = 0u64
+            for n in s.ed_notes {
+                if n.player != voice { continue }
+                let ns = n.start.to_i64() + off
+                if ns > el + 5200i64 { continue }
+                let ne = std.num.min(dur, n.end.to_i64() + off)
+                if ne <= 0i64 || ne + 1200i64 < el { continue }
+                let cs = std.num.max(0i64, ns)
+                if ne <= cs { continue }
+                if drawn >= 180u64 { break }
+                let x = std.num.max(0.0, playhead_x + (cs - el).to_f32() * px_per_ms)
+                let end = std.num.min(cw, playhead_x + (ne - el).to_f32() * px_per_ms)
+                if end <= 0.0 || x >= cw { continue }
+                let y = std.num.max(5.0, std.num.min(ch - 5.0, mid - (n.pitch.to_f32() - 62.0) * pitch_scale))
+                let active = cs <= el && ne > el
+                let ink = if n.kind == "*" { 0xffcf60u32 } else if n.kind == "F" { 0x8992b0u32 } else { color }
+                let bar_w = if ch < 45.0 { (if active { 6.0 } else { 4.5 }) } else { (if active { 8.5 } else { 6.0 }) }
+                c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(std.num.max(x + 2.0, end - 2.0), y),
+                    ui.canvas.StrokeStyle { width: bar_w, ink: ui.Color.from_rgb(ink, if active { 1.0 } else { 0.78 }) })
+                drawn += 1u64
+            }
+            c.line(ui.canvas.Pt.new(playhead_x, 0.0), ui.canvas.Pt.new(playhead_x, ch),
+                ui.canvas.StrokeStyle { width: 2.0, ink: rgb(0xffffff) })
+        }
+        v.row("words", ui.Box { h: .Fixed(if duet { 22.0 } else { 30.0 }), align: .Center }) { mut v =>
+            let before = ""
+            let current = ""
+            let after = ""
+            if found_line && !s.form.no_lyrics {
+                let line_notes: Vec<u64> = []
+                for idx in 0..s.ed_notes.len() {
+                    let n = s.ed_notes[idx]
+                    if n.player == voice && ed_line_for_time(s.ed_breaks, n.start) == active_line {
+                        line_notes.push(idx)
+                    }
+                }
+                for li in 0..line_notes.len() {
+                    let n = s.ed_notes[line_notes[li]]
+                    if n.kind == "F" || n.text == "~" || n.text.is_empty() { continue }
+                    let ns = std.num.max(0i64, n.start.to_i64() + off)
+                    let le = std.num.min(dur, n.end.to_i64() + off)
+                    // Extend lyric highlight across consecutive ~ holds on the same line.
+                    let k = li + 1u64
+                    while k < line_notes.len() {
+                        let nxt = s.ed_notes[line_notes[k]]
+                        if nxt.text == "~" {
+                            le = std.num.min(dur, nxt.end.to_i64() + off)
+                            k += 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    let add_space = false
+                    if k < line_notes.len() {
+                        let nxt = s.ed_notes[line_notes[k]]
+                        if nxt.new_word && nxt.kind != "F" { add_space = true }
+                    }
+                    let chunk = n.text.clone()
+                    if add_space { chunk.push(" ") }
+                    if le <= el { before.push(chunk) }
+                    else if ns <= el { current.push(chunk) }
+                    else { after.push(chunk) }
+                }
+            }
+            let max_font = if duet { 16.5 } else { 19.5 }
+            let base = ui.Font.sized(max_font, ui.FACE_SEMIBOLD)
+            let width = v.measure_text("$before$current$after", base)
+            let max_w = std.num.max(120.0, cw - 24.0)
+            let size = if width > max_w { std.num.max(11.5, max_font * max_w / width) } else { max_font }
+            let font = ui.Font.sized(size, ui.FACE_SEMIBOLD)
+            v.space()
+            v.text("done", before, v.style(ui.Style { color: .Some(rgb(color)), font }))
+            v.text("active", current, v.style(ui.Style { color: .Some(rgb(0xffcf60)), font }))
+            v.text("next", after, v.style(ui.Style { color: .Some(rgb(0xffffff)), font }))
+            v.space()
+        }
+    }
 }
 
 fn lane(s: State, mut v: ui.View<Msg>, voice: u64, duet: bool) {
@@ -60,7 +259,7 @@ fn lane(s: State, mut v: ui.View<Msg>, voice: u64, duet: bool) {
     let cw = 548.0
     let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x070719, 0.66)), radius: 8.0 })
     v.col("lane$voice", ui.Box { gap: 4.0, style: shade }) { mut v =>
-        v.canvas("pitch", ui.Size { w: cw, h: ch }) { mut c, time =>
+        v.canvas("pitch", ui.Size { w: cw, h: ch }) { mut c, _time =>
             for i in 0..5u64 {
                 let y = 8.0 + i.to_f32() * step
                 c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(cw, y),
@@ -112,18 +311,108 @@ fn lane(s: State, mut v: ui.View<Msg>, voice: u64, duet: bool) {
     }
 }
 
+fn draft_preview(s: State, mut v: ui.View<Msg>) {
+    v.key(ui.KeyIn.Space, ui.Mods {}, .DraftPlayToggle)
+    if !s.editing_draft {
+        wizard_stepper(mut v, 3u64)
+    }
+    let panel_w = 780.0
+    v.row("dp-head", ui.Box { w: .Fixed(panel_w), align: .Center, gap: 10.0 }) { mut v =>
+        text(mut v, "track", s.title, 18.0, 0xf5f5ff, true)
+        if !s.lyric_source.is_empty() && !s.form.no_lyrics {
+            ui.kit.badge(mut v, "src-badge", s.lyric_source, .Ok, .Dark)
+        }
+        if s.form.no_lyrics {
+            ui.kit.badge(mut v, "nl-badge", "No lyrics", .Warn, .Dark)
+        }
+        ui.kit.badge(mut v, "cnt-badge", "${s.ed_notes.len()} notes · ${s.ed_bpm} BPM", .Neutral, .Dark)
+    }
+    // Live karaoke preview stage
+    let stage_w = 780.0
+    let stage_h = 208.0
+    let black = v.style(ui.Style { bg: .Some(rgb(0x000000)), radius: 10.0, clip_children: true })
+    v.stack("stage", ui.Box { w: .Fixed(stage_w), h: .Fixed(stage_h), style: black }) { mut v =>
+        if s.frame > 0 { v.image("video", ui.Size { w: stage_w, h: stage_h }, s.image) }
+        let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x080919, 0.58)) })
+        v.col("score", ui.Box { w: .Fill, h: .Fill, style: shade, pad: ui.Insets.xy(14.0, 8.0), gap: 6.0 }) { mut v =>
+            let duet = for n in s.ed_notes { if n.player == 2u64 { break true } } else { false }
+            v.space()
+            editor_preview_lane(s, mut v, stage_w - 28.0, if duet { 54.0 } else { 96.0 }, 1u64, duet, s.lyric_offset)
+            if duet {
+                editor_preview_lane(s, mut v, stage_w - 28.0, 54.0, 2u64, duet, s.lyric_offset)
+            }
+            v.space()
+        }
+    }
+    // Scrubbable timeline + transport controls
+    v.col("dp-transport", ui.Box { w: .Fixed(panel_w), gap: 6.0 }) { mut v =>
+        scrub_timeline_bar(s, mut v, panel_w)
+        v.row("controls", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            if s.playing { btn(mut v, "stop", "⏸ Pause", .DraftPlayToggle, true) }
+            else { btn(mut v, "play", "▶ Play", .DraftPlayToggle, true) }
+            small_btn(mut v, "restart", "|◀ Restart", .PreviewSeek(0u64), false)
+            label(mut v, "timer", "${format_clock_ms(s.elapsed)}  /  ${format_clock_ms(s.duration)}     ·     Click or drag timeline above to jump")
+        }
+    }
+    // Quick live timing nudge strip
+    let card = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 8.0), bg: .Some(rgb(0x1c1f2e))
+        radius: 10.0, border_w: 1.0, border: .Some(rgb(0x2a2e42))
+    })
+    let head_st = v.style(ui.Style { color: .Some(rgb(0xe4d8ff)), font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD) })
+    v.row("timing-card", ui.Box { w: .Fixed(panel_w), align: .Center, gap: 6.0, style: card }) { mut v =>
+        let off_text = format_offset(s.lyric_offset)
+        v.text("lbl", "Timing:", head_st)
+        small_btn(mut v, "ff-1000", "-1s", .ShiftLyrics(-1000i64), false)
+        small_btn(mut v, "ff-250", "-0.25s", .ShiftLyrics(-250i64), false)
+        small_btn(mut v, "ff-50", "-0.05s", .ShiftLyrics(-50i64), false)
+        small_btn(mut v, "dl-50", "+0.05s", .ShiftLyrics(50i64), false)
+        small_btn(mut v, "dl-250", "+0.25s", .ShiftLyrics(250i64), false)
+        small_btn(mut v, "dl-1000", "+1s", .ShiftLyrics(1000i64), false)
+        ui.kit.badge(mut v, "offset-badge", off_text, if s.lyric_offset == 0i64 { .Neutral } else { .Warn }, .Dark)
+        if s.lyric_offset != 0i64 {
+            small_btn(mut v, "reset-timing", "Reset", .ResetLyrics, false)
+        }
+        v.space()
+        ui.kit.switch(mut v, "nl", "No lyrics", s.form.no_lyrics, .Toggle("no_lyrics"), .Dark)
+    }
+    // Step 4: Finetune (Y/N) decision panel
+    let fin_st = v.style(ui.Style {
+        pad: ui.Insets.xy(16.0, 12.0), bg: .Some(rgb(0x201d35))
+        radius: 12.0, border_w: 1.5, border: .Some(rgb(0x7c68d4))
+    })
+    v.col("finetune-card", ui.Box { w: .Fixed(panel_w), gap: 8.0, style: fin_st }) { mut v =>
+        text(mut v, "ft-title", "Step 4 · Do you want to finetune this chart?", 17.0, 0xf6f5ff, true)
+        label(mut v, "ft-desc", if s.editing_draft {
+            "Choose Yes to open the drag-and-drop Chart Editor — or No to save directly and return to your pack."
+        } else {
+            "Choose Yes to open the drag-and-drop Chart Editor — or No to add this song directly and return to your pack."
+        })
+        v.row("ft-buttons", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            btn(mut v, "finetune-yes", "Yes — Open Chart Editor", .FinetuneYes, true)
+            btn(mut v, "finetune-no", if s.editing_draft { "No — Save & Back to Pack" } else { "No — Add & Back to Pack" }, .FinetuneNo, true)
+            v.space()
+            small_btn(mut v, "back-sync", if s.editing_draft { "← Back to Edit" } else { "← Back to Lyrics" }, .Retry, false)
+            small_btn(mut v, "discard", "Discard", .Go("Songs"), false)
+        }
+    }
+}
+
 fn player(s: State, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Go("Songs"))
-    text(mut v, "track", s.title, 18.0, 0xf5f5ff, true)
-    let size = ui.Size { w: 576.0, h: 324.0 }
     let panel_w = 768.0
-    let black = v.style(ui.Style { bg: .Some(rgb(0x000000)) })
+    v.row("pv-head", ui.Box { w: .Fixed(panel_w), align: .Center, gap: 10.0 }) { mut v =>
+        text(mut v, "track", s.title, 18.0, 0xf5f5ff, true)
+        v.space()
+        small_btn(mut v, "open-ed", "Edit in Chart Editor", .OpenEditor("pack", -1i64), true)
+    }
+    let size = ui.Size { w: 576.0, h: 324.0 }
+    let black = v.style(ui.Style { bg: .Some(rgb(0x000000)), radius: 8.0, clip_children: true })
     v.stack("stage", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: black }) { mut v =>
         if s.frame > 0 { v.image("video", size, s.image) }
         let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x080919, 0.56)) })
         v.col("score", ui.Box { w: .Fill, h: .Fill, style: shade, pad: ui.Insets.xy(14.0, 10.0), gap: 8.0 }) { mut v =>
-            let duet = false
-            for n in s.notes { if n.player == 2 { duet = true; break } }
+            let duet = for n in s.notes { if n.player == 2 { break true } } else { false }
             v.space()
             lane(s, mut v, 1, duet)
             if duet { lane(s, mut v, 2, duet) }
@@ -134,11 +423,12 @@ fn player(s: State, mut v: ui.View<Msg>) {
             }
         }
     }
+    scrub_timeline_bar(s, mut v, panel_w)
     v.row("controls", ui.Box { w: .Fixed(panel_w), gap: 10.0, align: .Center }) { mut v =>
         if s.playing { btn(mut v, "stop", "Stop", .Do("stop"), true) }
         else { btn(mut v, "play", "Replay", .Do("play"), true) }
         btn(mut v, "back", "Back to songs", .Go("Songs"), false)
-        label(mut v, "timer", "${s.elapsed / 1000}s  /  ${(s.duration + 500) / 1000}s     ·     Gold bars mark bonus notes")
+        label(mut v, "timer", "${format_clock_ms(s.elapsed)}  /  ${format_clock_ms(s.duration)}     ·     Gold bars mark bonus notes")
     }
     let card = v.style(ui.Style {
         pad: ui.Insets.xy(14.0, 10.0), bg: .Some(rgb(0x1c1f2e))

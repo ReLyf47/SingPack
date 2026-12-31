@@ -347,6 +347,176 @@ class StudioWorkflowTests(unittest.TestCase):
                   "-c:v", "rawvideo", "-f", "null", "-"])
         self.assertFalse(studio.dispatch("check", {"pack": str(self.pack)})["issues"])
 
+    def test_pack_cover_thumbnails_staged_and_updated(self):
+        audio = self._make_tone("CI - Thumb Song.wav", 4)
+        img1 = self.root / "red.png"
+        img2 = self.root / "green.png"
+        core.run([self.ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=red:s=256x256", "-frames:v", "1", str(img1)])
+        core.run([self.ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=green:s=256x256", "-frames:v", "1", str(img2)])
+        draft = "#TITLE:Thumb Song\n#ARTIST:CI\n#MP3:CI - Thumb Song.wav\n#BPM:120\n#GAP:0\n: 0 8 0 Hi\nE\n"
+        sess = self.root / "session"
+        sess.mkdir()
+        pack = studio.desktop("commit-draft", {
+            "pack": str(self.pack), "audio": str(audio), "video": "", "cover": str(img1),
+            "id": "ThumbSong", "text": draft, "genre": "Pop", "difficulty": "Easy",
+            "gender": "Both", "theme": "Love", "start": "0", "transpose": "",
+            "coop": False, "bonus": True, "no_lyrics": False,
+        }, session=sess)
+        self.assertEqual(len(pack["songs"]), 1)
+        rev1 = pack["songs"][0]["cover_rev"]
+        self.assertGreater(rev1, 0)
+        rgba_path = sess / "covers" / "ThumbSong.rgba"
+        self.assertTrue(rgba_path.is_file())
+        raw1 = rgba_path.read_bytes()
+        self.assertEqual(len(raw1), 160 * 160 * 4)
+        self.assertGreater(raw1[0], 200)  # red channel high
+
+        # Replace cover and ensure thumbnail updates cleanly.
+        import time as _t
+        _t.sleep(0.02)
+        edited = studio.desktop("edit", {
+            "pack": str(self.pack), "id": "ThumbSong", "title": "Thumb Song", "artist": "CI",
+            "cover": str(img2), "video": "", "start": "",
+        }, session=sess)
+        rev2 = edited["songs"][0]["cover_rev"]
+        self.assertGreater(rev2, 0)
+        raw2 = rgba_path.read_bytes()
+        self.assertEqual(len(raw2), 160 * 160 * 4)
+        self.assertNotEqual(raw1, raw2)
+        self.assertGreater(raw2[1], 100)  # green channel high
+
+    def test_editor_pack_roundtrip_duet_bonus_freestyle_and_breaks(self):
+        import xml.etree.ElementTree as ET
+        audio = self._make_tone("CI - Editor Song.wav", 8)
+        draft = (
+            "#TITLE:Editor Song\n#ARTIST:CI\n#MP3:CI - Editor Song.wav\n#BPM:120\n#GAP:0\n"
+            ": 0 8 0 Hello\n: 10 8 2 world\nE\n"
+        )
+        sess = self.root / "ed-sess"
+        sess.mkdir()
+        studio.desktop("commit-draft", {
+            "pack": str(self.pack), "audio": str(audio), "video": "", "cover": "",
+            "id": "EditorSong", "text": draft, "genre": "Pop", "difficulty": "Medium",
+            "gender": "Both", "theme": "Love", "start": "0", "transpose": "",
+            "coop": False, "bonus": True, "no_lyrics": False,
+        }, session=sess)
+        orig_audio = (self.pack / "Songs/audio/EditorSong.ogg").read_bytes()
+        orig_cover = (self.pack / "Songs/covers/EditorSong.png").read_bytes()
+
+        loaded = studio.desktop("load-editor", {
+            "pack": str(self.pack), "id": "EditorSong", "mode": "pack",
+        }, session=sess)
+        self.assertEqual(len(loaded["editor_notes"]), 2)
+        self.assertGreater(loaded["duration"], 7000)
+        self.assertGreater(loaded["waveform_len"], 100)
+        wf_bytes = (sess / "waveform.bin").read_bytes()
+        self.assertEqual(len(wf_bytes), loaded["waveform_len"])
+        self.assertGreater(max(wf_bytes), 200)
+
+        edited_notes = [
+            {"start": 500, "end": 1100, "pitch": 62, "text": "Hel", "new_word": True, "player": 1, "kind": ":"},
+            {"start": 1100, "end": 1600, "pitch": 64, "text": "lo", "new_word": False, "player": 1, "kind": "*"},
+            {"start": 1600, "end": 2100, "pitch": 67, "text": "~", "new_word": False, "player": 1, "kind": ":"},
+            {"start": 2800, "end": 3400, "pitch": 60, "text": "World", "new_word": True, "player": 1, "kind": ":"},
+            {"start": 3500, "end": 4000, "pitch": 58, "text": "", "new_word": True, "player": 1, "kind": "F"},
+            {"start": 2900, "end": 3600, "pitch": 71, "text": "Echo", "new_word": True, "player": 2, "kind": "*"},
+        ]
+        edited_breaks = [2400]
+
+        saved_pack = studio.desktop("save-editor-chart", {
+            "pack": str(self.pack), "id": "EditorSong",
+            "title": "Editor Song", "artist": "CI",
+            "editor_notes": edited_notes, "breaks": edited_breaks,
+            "bpm": 136, "bonus": True, "no_lyrics": False,
+        }, session=sess)
+        self.assertEqual(saved_pack["songs"][0]["coopfriendly"], "Coop")
+        self.assertEqual((self.pack / "Songs/audio/EditorSong.ogg").read_bytes(), orig_audio)
+        self.assertEqual((self.pack / "Songs/covers/EditorSong.png").read_bytes(), orig_cover)
+        self.assertFalse(studio.dispatch("check", {"pack": str(self.pack)})["issues"])
+
+        beats = json.loads((self.pack / "Songs/beats/EditorSong.json").read_text(encoding="utf-8"))
+        self.assertEqual(beats["bpm"][0]["value"], 136)
+
+        feat_xml = (self.pack / "Songs/vxla_feat/EditorSong_feat.vxla").read_text(encoding="utf-8")
+        doc = ET.fromstring(feat_xml)
+        p1_notes = doc.findall("./IntervalLayer[@name='notes_full']/Interval")
+        p2_notes = doc.findall("./IntervalLayer[@name='notes2_full']/Interval")
+        self.assertEqual(len(p1_notes), 5)
+        self.assertEqual(len(p2_notes), 1)
+        self.assertTrue(p1_notes[1].attrib["value"].endswith("#h"))
+        self.assertTrue(p1_notes[4].attrib["value"].endswith(".-"))
+        self.assertTrue(p2_notes[0].attrib["value"].endswith("#h"))
+
+        # Re-open in editor and verify round-trip fidelity!
+        reloaded = studio.desktop("load-editor", {
+            "pack": str(self.pack), "id": "EditorSong", "mode": "pack",
+        }, session=sess)
+        self.assertEqual(reloaded["bpm"], 136)
+        self.assertEqual(reloaded["breaks"], [2400])
+        self.assertEqual(len(reloaded["editor_notes"]), 6)
+        p1_re = [n for n in reloaded["editor_notes"] if n["player"] == 1]
+        self.assertEqual([n["start"] for n in p1_re], [500, 1100, 1600, 2800, 3500])
+        self.assertEqual([n["pitch"] for n in p1_re], [62, 64, 67, 60, 58])
+        self.assertEqual([n["kind"] for n in p1_re], [":", "*", ":", ":", "F"])
+        self.assertEqual([n["text"] for n in p1_re], ["Hel", "lo", "~", "World", ""])
+        self.assertFalse(p1_re[1]["new_word"])
+
+    def test_editor_new_song_blank_commit_and_text_roundtrip(self):
+        audio = self._make_tone("Nova - Handcrafted.wav", 6)
+        sess = self.root / "new-sess"
+        sess.mkdir()
+
+        blank = studio.desktop("load-editor", {
+            "pack": str(self.pack), "mode": "draft", "audio": str(audio),
+            "title": "Handcrafted", "artist": "Nova", "video": "", "text": "",
+        }, session=sess)
+        self.assertEqual(blank["editor_notes"], [])
+        self.assertGreater(blank["duration"], 5000)
+        self.assertGreater(blank["waveform_len"], 50)
+
+        notes = [
+            {"start": 400, "end": 1000, "pitch": 60, "text": "Sing", "new_word": True, "player": 1, "kind": ":"},
+            {"start": 1200, "end": 1900, "pitch": 64, "text": "now", "new_word": True, "player": 1, "kind": "*"},
+            {"start": 2800, "end": 3500, "pitch": 67, "text": "free", "new_word": True, "player": 1, "kind": ":"},
+        ]
+        breaks = [2300]
+
+        # Test visual <-> raw .txt conversion round-trip.
+        as_txt = studio.desktop("editor-to-text", {
+            "editor_notes": notes, "breaks": breaks, "title": "Handcrafted", "artist": "Nova",
+            "audio": str(audio), "bpm": 128, "duration": blank["duration"], "no_lyrics": False,
+        })
+        raw_text = "\n".join(as_txt["lines"]) + "\n"
+        self.assertIn("#TITLE:Handcrafted", raw_text)
+        self.assertIn("- 230", raw_text)
+        back = studio.desktop("text-to-editor", {"text": raw_text, "duration": blank["duration"]})
+        self.assertEqual([n["start"] for n in back["editor_notes"]], [400, 1200, 2800])
+        self.assertEqual([n["pitch"] for n in back["editor_notes"]], [60, 64, 67])
+        self.assertEqual(back["breaks"], [2300])
+
+        # Test play-draft with seeking (mocking system audio device).
+        with patch("preview.play") as mock_play:
+            pv = studio.desktop("play-draft", {
+                "audio": str(audio), "video": "", "start_ms": 1500,
+                "editor_notes": notes, "breaks": breaks, "no_lyrics": False,
+            }, session=sess)
+            mock_play.assert_called_once()
+            self.assertEqual(pv["start_ms"], 1500)
+            self.assertEqual(len(pv["notes"]), 3)
+
+        # Commit directly from editor into pack!
+        pack = studio.desktop("commit-editor-chart", {
+            "pack": str(self.pack), "audio": str(audio), "video": "", "cover": "",
+            "id": "Handcrafted", "title": "Handcrafted", "artist": "Nova",
+            "editor_notes": notes, "breaks": breaks, "bpm": 128,
+            "genre": "Pop", "difficulty": "Easy", "gender": "Both", "theme": "Party",
+            "start": "0", "coop": False, "bonus": True, "no_lyrics": False,
+        }, session=sess)
+        self.assertEqual(len(pack["songs"]), 1)
+        self.assertEqual(pack["songs"][0]["id"], "Handcrafted")
+        self.assertGreater(pack["songs"][0]["cover_rev"], 0)
+        self.assertFalse(studio.dispatch("check", {"pack": str(self.pack)})["issues"])
+
 
 if __name__ == "__main__":
     unittest.main()
